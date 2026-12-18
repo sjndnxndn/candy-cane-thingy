@@ -1,4 +1,4 @@
-print("CaneRush v1.42 loaded")
+print("CaneRush v1.43 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.42"
+local VERSION = "1.43"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -26,6 +26,7 @@ local STUCK_ACTION_DELAY = 0.55
 local SPAWN_STUCK_TIME_LIMIT = 6.0
 local OBSTACLE_LOOKAHEAD = 5.5
 local OBSTACLE_STEER_TIME = 1.4
+local STEER_COOLDOWN = 2.2
 local JUMP_COOLDOWN = 0.45
 local OBSTACLE_CACHE_TIME = 8.0
 
@@ -343,7 +344,7 @@ local function getMap()
     return workspace:FindFirstChild("ChristmasMap")
 end
 
--- ========== OBSTACLES: Forest, Cottages, Giant Tree ==========
+-- ========== OBSTACLES ==========
 local function refreshObstacleCache(force)
     local now = os.clock()
     if not force and now - obstacleCacheTime < OBSTACLE_CACHE_TIME and #obstacleParts > 0 then return end
@@ -1055,7 +1056,7 @@ local function raycastWorkspace(origin, dir, dist, excludeList)
     return workspace:Raycast(origin, dir * dist, params)
 end
 
--- Pathfinding with obstacle detour around trees/cottages/giant tree
+-- Pathfinding: skip behind waypoints, steer cooldown, fresh path after steer
 local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
     local reachDist = stopDist or REACHED_DISTANCE
     local activeHrp, activeHum = getAliveHRP()
@@ -1078,11 +1079,20 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
     local lastActionTime = 0
     local steerTarget = nil
     local steerUntil = 0
+    local steerCooldownUntil = 0
 
     local function getMoveDir(fromPos, toPos)
         local d = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
         if d.Magnitude < 0.1 then return Vector3.new(0, 0, -1) end
         return d.Unit
+    end
+
+    local function isBehind(hrpPos, wpos, goalPos)
+        local toGoal = Vector3.new(goalPos.X - hrpPos.X, 0, goalPos.Z - hrpPos.Z)
+        local toW = Vector3.new(wpos.X - hrpPos.X, 0, wpos.Z - hrpPos.Z)
+        if toGoal.Magnitude < 0.5 or toW.Magnitude < 0.5 then return false end
+        if toW.Magnitude > 8 then return false end
+        return toW.Unit:Dot(toGoal.Unit) < -0.35
     end
 
     local function tryJump()
@@ -1121,6 +1131,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         local p = activeHrp.Position + sideDir * 7 + moveDir * 1.5
         steerTarget = Vector3.new(p.X, activeHrp.Position.Y, p.Z)
         steerUntil = os.clock() + OBSTACLE_STEER_TIME
+        steerCooldownUntil = os.clock() + STEER_COOLDOWN
         currentWps = nil
         lastPathTime = 0
         activeHum:MoveTo(steerTarget)
@@ -1156,6 +1167,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         if res then gy = res.Position.Y end
         steerTarget = Vector3.new(sidePoint.X, gy, sidePoint.Z)
         steerUntil = os.clock() + OBSTACLE_STEER_TIME
+        steerCooldownUntil = os.clock() + STEER_COOLDOWN
         currentWps = nil
         lastPathTime = 0
         activeHum:MoveTo(steerTarget)
@@ -1190,6 +1202,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             spawnFailCount = 0
             stuckActions = 0
             steerTarget = nil
+            steerCooldownUntil = 0
             stuckTime = os.clock()
             lastPos = activeHrp.Position
             continue
@@ -1239,6 +1252,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             end
         end
 
+        -- Recompute path every 5s or when missing
         if (not currentWps) or (os.clock() - lastPathTime >= PATH_RECOMPUTE_INTERVAL) then
             lastPathTime = os.clock()
             local goal = recoveryMode and getSpawnPosition() or targetPos
@@ -1254,8 +1268,19 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             end)
             if ok and path.Status == Enum.PathStatus.Success then
                 currentWps = path:GetWaypoints()
-                wpIndex = 2
                 drawPathViz(currentWps, goal, recoveryMode)
+                -- Skip leading waypoints that are behind the character
+                local startIdx = math.min(2, #currentWps)
+                for i = 2, #currentWps do
+                    local wpos = currentWps[i].Position
+                    if i < #currentWps and isBehind(activeHrp.Position, wpos, goal) then
+                        -- skip
+                    else
+                        startIdx = i
+                        break
+                    end
+                end
+                wpIndex = startIdx
                 if recoveryMode then
                     spawnFailCount = 0
                 else
@@ -1287,10 +1312,14 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         end
         local moveDir = getMoveDir(activeHrp.Position, curGoalPos)
 
-        if steerTarget and os.clock() < steerUntil then
+        local now = os.clock()
+        if steerTarget and now < steerUntil then
             activeHum:MoveTo(steerTarget)
             if (activeHrp.Position - steerTarget).Magnitude < 2.2 then
                 steerUntil = 0
+                steerTarget = nil
+                currentWps = nil
+                lastPathTime = 0
             end
         else
             if steerTarget then
@@ -1300,49 +1329,38 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             end
 
             local excl = { player.Character, pathVizFolder }
-            -- standing on tree/house check
-            local downHit = raycastWorkspace(activeHrp.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, -1, 0), 8, excl)
-            if downHit and isTreeOrHouseInst(downHit.Instance) then
-                startSteerAroundObstacle(downHit.Instance, moveDir)
-            else
-                local hit = nil
-                local o1 = activeHrp.Position + Vector3.new(0, 0.6, 0)
-                local o2 = activeHrp.Position + Vector3.new(0, 1.8, 0)
-                local o3 = activeHrp.Position + Vector3.new(0, 3.2, 0)
-                hit = raycastWorkspace(o1, moveDir, OBSTACLE_LOOKAHEAD, excl)
-                if not hit or math.abs(hit.Normal.Y) >= 0.85 then
-                    hit = raycastWorkspace(o2, moveDir, OBSTACLE_LOOKAHEAD, excl)
-                end
-                if not hit or math.abs(hit.Normal.Y) >= 0.85 then
-                    hit = raycastWorkspace(o3, moveDir, OBSTACLE_LOOKAHEAD, excl)
-                end
-                if hit and isTreeOrHouseInst(hit.Instance) then
-                    startSteerAroundObstacle(hit.Instance, moveDir)
-                    setStatus(true, "Steering around tree/house...")
-                elseif hit and math.abs(hit.Normal.Y) < 0.85 then
-                    if activeHum.FloorMaterial ~= Enum.Material.Air then
-                        tryJump()
-                    end
-                end
-            end
 
-            if not (steerTarget and os.clock() < steerUntil) then
-                if currentWps and currentWps[wpIndex] then
-                    local wp = currentWps[wpIndex]
+            -- Standing on top of tree/house?
+            local downHit = raycastWorkspace(activeHrp.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, -1, 0), 8, excl)
+            if downHit and isTreeOrHouseInst(downHit.Instance) and now > steerCooldownUntil then
+                startSteerAroundObstacle(downHit.Instance, moveDir)
+            elseif currentWps and currentWps[wpIndex] then
+                -- Skip intermediate waypoints that ended up behind us
+                while currentWps and wpIndex < #currentWps and isBehind(activeHrp.Position, currentWps[wpIndex].Position, targetPos) do
+                    wpIndex = wpIndex + 1
+                end
+                local wp = currentWps and currentWps[wpIndex]
+                if wp then
                     local wpos = wp.Position
                     local handled = false
 
-                    if wpos.Y - activeHrp.Position.Y > 5 then
+                    -- Waypoint on top of tree?
+                    if wpos.Y - activeHrp.Position.Y > 5 and now > steerCooldownUntil then
                         local near = findNearestObstaclePart(wpos)
-                        startSteerAroundObstacle(near, moveDir)
-                        handled = true
-                    else
+                        if near then
+                            startSteerAroundObstacle(near, moveDir)
+                            handled = true
+                        end
+                    end
+
+                    -- Tree/house directly blocking path to waypoint?
+                    if not handled and now > steerCooldownUntil then
                         local dirW = Vector3.new(wpos.X - activeHrp.Position.X, 0, wpos.Z - activeHrp.Position.Z)
                         local distW = dirW.Magnitude
                         if distW > 0.5 then
                             dirW = dirW.Unit
                             local hw = raycastWorkspace(activeHrp.Position + Vector3.new(0, 1.2, 0), dirW, math.min(distW, OBSTACLE_LOOKAHEAD), excl)
-                            if hw and isTreeOrHouseInst(hw.Instance) and math.abs(hw.Normal.Y) < 0.85 then
+                            if hw and isTreeOrHouseInst(hw.Instance) and math.abs(hw.Normal.Y) < 0.85 and (hw.Position - activeHrp.Position).Magnitude < 4.5 then
                                 startSteerAroundObstacle(hw.Instance, moveDir)
                                 handled = true
                             end
@@ -1360,9 +1378,9 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                             if not currentWps[wpIndex] then currentWps = nil end
                         end
                     end
-                elseif not recoveryMode then
-                    activeHum:MoveTo(targetPos)
                 end
+            elseif not recoveryMode then
+                activeHum:MoveTo(targetPos)
             end
         end
 
@@ -1374,9 +1392,9 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         else
             local stuckFor = os.clock() - stuckTime
             if stuckFor > STUCK_TIME_LIMIT then
-                local now = os.clock()
-                if now - lastActionTime > STUCK_ACTION_DELAY then
-                    lastActionTime = now
+                local tnow = os.clock()
+                if tnow - lastActionTime > STUCK_ACTION_DELAY then
+                    lastActionTime = tnow
                     stuckActions = stuckActions + 1
 
                     local excl = { player.Character, pathVizFolder }
@@ -1389,7 +1407,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                         elseif obsHit and math.abs(obsHit.Normal.Y) < 0.85 then
                             tryJump()
                             if stuckActions >= 2 then
-                                startSteerAroundObstacle(obsHit.Instance, moveDir)
+                                startSteer(nil, moveDir)
                             end
                         else
                             currentWps = nil
@@ -2501,7 +2519,6 @@ local function starLoop(id)
             break
         end
 
-        -- Failed to open Star: reset and retry instead of dying immediately
         starFailStrikes = starFailStrikes + 1
         if starFailStrikes <= 3 then
             setStatus(false, "Star failed (" .. starFailStrikes .. "/3) - resetting to retry...")
@@ -2621,7 +2638,6 @@ local function runLoop(id)
                 if closed or runId ~= id or not running then break end
             end
         elseif not best then
-            -- No target: re-look, then reset, then restart farm
             setStatus(true, "No pickups found - re-scanning...")
             local found = false
             for _ = 1, 3 do
