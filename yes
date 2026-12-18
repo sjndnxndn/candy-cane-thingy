@@ -5,7 +5,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.11"
+local VERSION = "1.12"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
@@ -51,14 +51,30 @@ local connections = {}
 
 local cachedSantaPos = nil
 local autoShop = true
-local autoStarQuest = true
-local starQuestDoneThisRun = false
 
-local doStarQuestTrip -- forward declaration
+-- Star Quest own state
+local starRunning = false
+local starRunId = 0
 
 local function addConn(conn)
 	table.insert(connections, conn)
 	return conn
+end
+
+--========================================================
+-- Executor function lookup
+--========================================================
+local function getGlobalFunction(name)
+	local ok, fn = pcall(function()
+		if rawget(getfenv(), name) then return rawget(getfenv(), name) end
+	end)
+	if ok and type(fn) == "function" then return fn end
+	if type(_G[name]) == "function" then return _G[name] end
+	if getgenv then
+		local ok2, fn2 = pcall(function() return getgenv()[name] end)
+		if ok2 and type(fn2) == "function" then return fn2 end
+	end
+	return nil
 end
 
 --========================================================
@@ -104,11 +120,9 @@ local function getShopPad()
 	return nil
 end
 
--- Exact Star NPC lookup:
--- Workspace.ChristmasMap.StarCabin.Star -> Label -> PromptPoint -> StarPrompt
+-- Star NPC: Workspace.ChristmasMap.StarCabin.Star
 local function getStarNpc()
 	local map = getChristmasMap()
-
 	if map then
 		local cabin = map:FindFirstChild("StarCabin")
 		if cabin then
@@ -125,52 +139,89 @@ local function getStarNpc()
 			if star then return star end
 		end
 	end
-
-	local searchRoot = map or workspace
-	for _, obj in ipairs(searchRoot:GetDescendants()) do
-		if obj:IsA("Model") or obj:IsA("BasePart") then
-			local n = string.lower(obj.Name)
-			if n == "star" or n == "starnpc" or n == "npcstar" then
-				local hasPrompt = false
-				for _, d in ipairs(obj:GetDescendants()) do
-					if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
-						hasPrompt = true
-						break
-					end
-				end
-				if hasPrompt or obj:FindFirstChildOfClass("Humanoid") then
-					return obj
-				end
-			end
-		end
-	end
-
 	return nil
 end
 
--- Best reference part on Star for position/facing
-local function getStarReferencePart(star)
+-- Prefer actual body parts over overhead Label
+local function getStarBodyPart(star)
 	if not star then return nil end
 	if star:IsA("BasePart") then return star end
-	if star:IsA("Model") then
-		local hrp = star:FindFirstChild("HumanoidRootPart")
-		if hrp and hrp:IsA("BasePart") then return hrp end
-		if star.PrimaryPart then return star.PrimaryPart end
-		local head = star:FindFirstChild("Head")
-		if head and head:IsA("BasePart") then return head end
-		local label = star:FindFirstChild("Label")
-		if label and label:IsA("BasePart") then return label end
-		for _, d in ipairs(star:GetDescendants()) do
-			if d:IsA("BasePart") then return d end
+
+	local hrp = star:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then return hrp end
+
+	if star.PrimaryPart and star.PrimaryPart:IsA("BasePart") and star.PrimaryPart.Name ~= "Label" then
+		return star.PrimaryPart
+	end
+
+	for _, partName in ipairs({ "LowerTorso", "UpperTorso", "Torso", "Head" }) do
+		local p = star:FindFirstChild(partName)
+		if p and p:IsA("BasePart") then return p end
+	end
+
+	-- Lowest part that isn't the overhead Label
+	local best, bestY = nil, math.huge
+	for _, d in ipairs(star:GetDescendants()) do
+		if d:IsA("BasePart") and d.Name ~= "Label" and d.Position.Y < bestY then
+			best, bestY = d, d.Position.Y
 		end
 	end
+	if best then return best end
+
+	local label = star:FindFirstChild("Label")
+	if label and label:IsA("BasePart") then return label end
 	return nil
 end
 
--- Find floor Y under a point using raycast (ignores player character and Star)
-local function raycastGroundY(point)
+local function getStarPrompt(star)
+	if not star then return nil end
+	local label = star:FindFirstChild("Label")
+	if label then
+		local pp = label:FindFirstChild("PromptPoint")
+		if pp then
+			local sp = pp:FindFirstChild("StarPrompt")
+			if sp and sp:IsA("ProximityPrompt") then return sp end
+			local any = pp:FindFirstChildOfClass("ProximityPrompt")
+			if any then return any end
+		end
+		local anyLabel = label:FindFirstChild("StarPrompt", true)
+		if anyLabel and anyLabel:IsA("ProximityPrompt") then return anyLabel end
+	end
+	local fallback = star:FindFirstChildOfClass("ProximityPrompt")
+	if fallback then return fallback end
+	local desc = star:FindFirstChild("StarPrompt", true)
+	if desc and desc:IsA("ProximityPrompt") then return desc end
+	return nil
+end
+
+-- Returns target position 3 studs in front of Star ON THE GROUND, plus Star's body part
+local function getStarFrontPosition(star, hrp)
+	local ref = getStarBodyPart(star)
+	if not ref then
+		return getPivotPosition(star) + Vector3.new(0, 3, 0), nil
+	end
+
+	local base = ref.Position
+	local refName = ref.Name
+	local look = ref.CFrame.LookVector
+	local flat = Vector3.new(look.X, 0, look.Z)
+
+	-- Overhead Label parts can have weird rotations: fall back to direction toward player
+	if refName == "Label" or flat.Magnitude < 0.05 then
+		if hrp then
+			local dir = hrp.Position - base
+			flat = Vector3.new(dir.X, 0, dir.Z)
+		end
+	end
+	if flat.Magnitude < 0.05 then
+		flat = Vector3.new(0, 0, -1)
+	end
+	flat = flat.Unit
+
+	local front = base + flat * STAR_FRONT_DISTANCE
+
+	-- Raycast down from around player torso height (below cabin roof) to find the real floor
 	local character = player.Character
-	local star = getStarNpc()
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	local ignore = {}
@@ -178,42 +229,26 @@ local function raycastGroundY(point)
 	if star then table.insert(ignore, star) end
 	params.FilterDescendantsInstances = ignore
 
-	local origin = Vector3.new(point.X, point.Y + 25, point.Z)
-	local result = workspace:Raycast(origin, Vector3.new(0, -80, 0), params)
-	if result then
-		return result.Position.Y
-	end
-	return nil
-end
+	local startY = (hrp and hrp.Position.Y or base.Y) + 1.5
+	local res = workspace:Raycast(Vector3.new(front.X, startY, front.Z), Vector3.new(0, -100, 0), params)
 
--- Returns a point 3 studs in front of Star at standing height
-local function getStarFrontPosition(star)
-	local ref = getStarReferencePart(star)
-	if not ref then
-		return getPivotPosition(star) + Vector3.new(0, 3, 0)
-	end
-
-	local cf = ref.CFrame
-	local look = cf.LookVector
-	-- Flatten look direction to horizontal
-	local flat = Vector3.new(look.X, 0, look.Z)
-	if flat.Magnitude < 0.01 then
-		flat = Vector3.new(0, 0, -1)
-	end
-	flat = flat.Unit
-
-	local base = cf.Position
-	local front = base + flat * STAR_FRONT_DISTANCE
-
-	local groundY = raycastGroundY(front)
-	local y
-	if groundY then
-		y = groundY + 3   -- HRP height above ground
+	local groundY
+	if res then
+		groundY = res.Position.Y
 	else
-		y = base.Y
+		-- Second try starting from Star's body part Y + 1
+		local res2 = workspace:Raycast(Vector3.new(front.X, base.Y + 1, front.Z), Vector3.new(0, -60, 0), params)
+		if res2 then
+			groundY = res2.Position.Y
+		elseif hrp then
+			groundY = hrp.Position.Y - 3
+		else
+			groundY = base.Y - 3
+		end
 	end
 
-	return Vector3.new(front.X, y, front.Z)
+	-- HumanoidRootPart is ~3 studs above the floor
+	return Vector3.new(front.X, groundY + 3, front.Z), ref
 end
 
 local function resolveDepositTarget()
@@ -298,17 +333,31 @@ local function isGuiOpen(gui)
 end
 
 --========================================================
--- Dialogue handling (Star quest prompt: Yes / No)
+-- Dialogue / button clicking
 --========================================================
+local function clickButtonPhysical(btn)
+	if not btn then return false end
+	local ok = pcall(function()
+		local vim = getGlobalFunction("VirtualInputManager") or game:GetService("VirtualInputManager")
+		if not vim then return end
+		local center = btn.AbsolutePosition + btn.AbsoluteSize / 2
+		vim:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 1)
+		task.wait(0.05)
+		vim:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 1)
+	end)
+	return ok
+end
+
 local function fireGuiButton(btn)
 	if not btn or not btn:IsA("GuiButton") then return false end
 	local fired = false
 
-	if firesignal then
-		pcall(function() firesignal(btn.MouseButton1Click) end)
+	local firesignalFn = getGlobalFunction("firesignal")
+	if firesignalFn then
+		pcall(function() firesignalFn(btn.MouseButton1Click) end)
 		fired = true
-		pcall(function() firesignal(btn.Activated) end)
-		pcall(function() firesignal(btn.MouseButton1Down) end)
+		pcall(function() firesignalFn(btn.Activated) end)
+		pcall(function() firesignalFn(btn.MouseButton1Down) end)
 	end
 
 	if not fired then
@@ -319,6 +368,11 @@ local function fireGuiButton(btn)
 			end
 		end)
 	end
+
+	if not fired then
+		fired = clickButtonPhysical(btn)
+	end
+
 	return fired
 end
 
@@ -384,52 +438,56 @@ local function findDialogueGui()
 end
 
 --========================================================
--- Prompt activation (generalized)
+-- Prompt activation
 --========================================================
+local function firePromptMethods(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") then return false end
+
+	pcall(function()
+		prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance or 10, 100)
+		prompt.RequiresLineOfSight = false
+		prompt.Enabled = true
+	end)
+
+	local fired = false
+	local firepromptFn = getGlobalFunction("fireproximityprompt")
+
+	if firepromptFn then
+		local ok = pcall(firepromptFn, prompt)
+		if ok then fired = true end
+	end
+
+	-- InputHold simulation
+	local hold = tonumber(prompt.HoldDuration) or 0
+	pcall(function() prompt:InputHoldBegin() end)
+	task.wait(math.max(math.min(hold, 1.5), 0.1) + 0.1)
+	pcall(function() prompt:InputHoldEnd() end)
+
+	-- Signal fallback
+	local firesignalFn = getGlobalFunction("firesignal")
+	if firesignalFn then
+		pcall(function() firesignalFn(prompt.PromptButtonHoldBegan) end)
+		task.wait(math.max(math.min(hold, 1.5), 0.1))
+		pcall(function() firesignalFn(prompt.PromptButtonHoldEnded) end)
+	end
+
+	return fired or true
+end
+
 local function activatePromptOnObject(target)
 	if not target then return false end
 
-	local prompt = nil
 	for _, obj in ipairs(target:GetDescendants()) do
 		if obj:IsA("ProximityPrompt") then
-			prompt = obj
-			break
+			return firePromptMethods(obj)
 		end
 	end
 
-	if prompt then
-		pcall(function()
-			prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance or 10, 100)
-			prompt.RequiresLineOfSight = false
-			prompt.Enabled = true
-		end)
-
-		-- Best: executor native function
-		if fireproximityprompt then
-			local ok = pcall(fireproximityprompt, prompt)
-			if ok then return true end
-		end
-
-		-- Standard prompt input hold
-		local hold = prompt.HoldDuration or 0
-		pcall(function() prompt:InputHoldBegin() end)
-		task.wait(math.max(hold, 0.1) + 0.1)
-		pcall(function() prompt:InputHoldEnd() end)
-
-		-- Signal fallback
-		if firesignal then
-			pcall(firesignal, prompt.PromptButtonHoldBegan)
-			task.wait(math.max(hold, 0.1))
-			pcall(firesignal, prompt.PromptButtonHoldEnded)
-		end
-		return true
-	end
-
-	-- ClickDetector fallback
 	for _, obj in ipairs(target:GetDescendants()) do
 		if obj:IsA("ClickDetector") then
-			if fireclickdetector then
-				local ok = pcall(fireclickdetector, obj)
+			local fireclickFn = getGlobalFunction("fireclickdetector")
+			if fireclickFn then
+				local ok = pcall(fireclickFn, obj)
 				if ok then return true end
 			end
 			pcall(function()
@@ -592,13 +650,30 @@ screenGui.ResetOnSpawn = false
 screenGui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(300, 346)
+frame.Size = UDim2.fromOffset(300, 350)
 frame.AnchorPoint = Vector2.new(0.5, 0.5)
 frame.Position = UDim2.new(0.5, 0, 0.5, 0)
 frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 frame.BorderSizePixel = 0
 frame.Active = true
 frame.Parent = screenGui
+
+local savedFramePosition = frame.Position
+local guiMinimized = false
+
+-- Small reopen button shown when GUI is moved off-screen
+local reopenButton = Instance.new("TextButton")
+reopenButton.Size = UDim2.fromOffset(120, 40)
+reopenButton.AnchorPoint = Vector2.new(0, 0.5)
+reopenButton.Position = UDim2.new(0, 12, 0.5, 0)
+reopenButton.BackgroundColor3 = Color3.fromRGB(40, 110, 200)
+reopenButton.BorderSizePixel = 0
+reopenButton.TextColor3 = Color3.new(1, 1, 1)
+reopenButton.TextScaled = true
+reopenButton.Font = Enum.Font.GothamBold
+reopenButton.Text = "Open Cane GUI"
+reopenButton.Visible = false
+reopenButton.Parent = screenGui
 
 local titleBar = Instance.new("Frame")
 titleBar.Size = UDim2.new(1, 0, 0, 30)
@@ -747,27 +822,17 @@ shopToggleButton.Font = Enum.Font.GothamBold
 shopToggleButton.Text = "On"
 shopToggleButton.Parent = frame
 
-local starRowLabel = Instance.new("TextLabel")
-starRowLabel.Size = UDim2.new(0.5, 0, 0, 28)
-starRowLabel.Position = UDim2.new(0.05, 0, 0, 298)
-starRowLabel.BackgroundTransparency = 1
-starRowLabel.TextColor3 = Color3.new(1, 1, 1)
-starRowLabel.TextScaled = true
-starRowLabel.TextXAlignment = Enum.TextXAlignment.Left
-starRowLabel.Font = Enum.Font.Gotham
-starRowLabel.Text = "Star Quest:"
-starRowLabel.Parent = frame
-
-local starToggleButton = Instance.new("TextButton")
-starToggleButton.Size = UDim2.new(0.4, 0, 0, 28)
-starToggleButton.Position = UDim2.new(0.55, 0, 0, 298)
-starToggleButton.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
-starToggleButton.BorderSizePixel = 0
-starToggleButton.TextColor3 = Color3.new(1, 1, 1)
-starToggleButton.TextScaled = true
-starToggleButton.Font = Enum.Font.GothamBold
-starToggleButton.Text = "On"
-starToggleButton.Parent = frame
+-- Dedicated Auto Star Quest farm button
+local starFarmButton = Instance.new("TextButton")
+starFarmButton.Size = UDim2.new(0.9, 0, 0, 36)
+starFarmButton.Position = UDim2.new(0.05, 0, 0, 302)
+starFarmButton.BackgroundColor3 = Color3.fromRGB(150, 90, 30)
+starFarmButton.BorderSizePixel = 0
+starFarmButton.TextColor3 = Color3.new(1, 1, 1)
+starFarmButton.TextScaled = true
+starFarmButton.Font = Enum.Font.GothamBold
+starFarmButton.Text = "Start Star Quest"
+starFarmButton.Parent = frame
 
 local function updateInfo()
 	infoLabel.Text = "Speed: " .. speed .. " SPS   Canes: " .. collectedCount .. "/" .. maxCanes
@@ -785,6 +850,33 @@ local function setRunning(state)
 	toggleButton.Text = running and "Stop" or "Start"
 	toggleButton.BackgroundColor3 = running and Color3.fromRGB(200, 40, 40) or Color3.fromRGB(40, 160, 60)
 end
+
+local function setStarRunning(state)
+	if closed then return end
+	starRunning = state
+	starFarmButton.Text = starRunning and "Stop Star Quest" or "Start Star Quest"
+	starFarmButton.BackgroundColor3 = starRunning and Color3.fromRGB(200, 40, 40) or Color3.fromRGB(150, 90, 30)
+end
+
+local function minimizeGui()
+	if closed or guiMinimized then return end
+	guiMinimized = true
+	savedFramePosition = frame.Position
+	frame.Position = UDim2.new(-1, 0, 0.5, 0)
+	frame.Visible = false
+	reopenButton.Visible = true
+end
+
+local function restoreGui()
+	if closed or not guiMinimized then return end
+	guiMinimized = false
+	frame.Position = savedFramePosition or UDim2.new(0.5, 0, 0.5, 0)
+	frame.Visible = true
+	reopenButton.Visible = false
+end
+
+addConn(closeButton.MouseButton1Click:Connect(minimizeGui))
+addConn(reopenButton.MouseButton1Click:Connect(restoreGui))
 
 local function applyMaxCanes(text)
 	local n = math.floor(tonumber(text) or 0)
@@ -814,24 +906,6 @@ addConn(shopToggleButton.MouseButton1Click:Connect(function()
 	shopToggleButton.Text = autoShop and "On" or "Off"
 	shopToggleButton.BackgroundColor3 = autoShop and Color3.fromRGB(40, 160, 60) or Color3.fromRGB(120, 50, 50)
 	setStatus(true, "Auto Shop: " .. (autoShop and "On" or "Off"))
-end))
-
-addConn(starToggleButton.MouseButton1Click:Connect(function()
-	if closed then return end
-	autoStarQuest = not autoStarQuest
-	starToggleButton.Text = autoStarQuest and "On" or "Off"
-	starToggleButton.BackgroundColor3 = autoStarQuest and Color3.fromRGB(40, 160, 60) or Color3.fromRGB(120, 50, 50)
-	setStatus(true, "Star Quest: " .. (autoStarQuest and "On" or "Off"))
-	if autoStarQuest and running and doStarQuestTrip then
-		task.spawn(function()
-			local myId = runId
-			local character = player.Character
-			local hrp = character and character:FindFirstChild("HumanoidRootPart")
-			if hrp then
-				doStarQuestTrip(hrp, myId)
-			end
-		end)
-	end
 end))
 
 local function setSliderAlpha(alpha)
@@ -939,7 +1013,7 @@ local function waitForGround(hrp, myId)
 	local settledFrames = 0
 
 	while elapsed < GROUND_TIMEOUT do
-		if closed or (myId and runId ~= myId) or not hrp.Parent then return false end
+		if closed or (myId and runId ~= myId and starRunId ~= myId) or not hrp.Parent then return false end
 		if humanoid.Health <= 0 then return false end
 		local pos = hrp.Position
 		local velY = hrp.AssemblyLinearVelocity.Y
@@ -957,12 +1031,13 @@ local function waitForGround(hrp, myId)
 	return false
 end
 
-local function moveTo(hrp, targetOrGetter, myId)
+local function moveTo(hrp, targetOrGetter, myId, isStarLoop)
 	local result = "arrived"
 	hrp.Anchored = true
 
 	while true do
-		if closed or runId ~= myId or not running then
+		local active = isStarLoop and starRunning and starRunId == myId or (not isStarLoop and running and runId == myId)
+		if closed or not active then
 			result = "stopped"
 			break
 		end
@@ -997,19 +1072,22 @@ local function moveTo(hrp, targetOrGetter, myId)
 		tween.Completed:Wait()
 		activeTween = nil
 
-		if step < remaining and runId == myId and running and not closed and hrp.Parent then
-			hrp.Anchored = false
-			task.wait(STEP_PAUSE)
-			if closed or runId ~= myId or not running or not hrp.Parent then continue end
-			waitForGround(hrp, myId)
-			if closed or runId ~= myId or not running or not hrp.Parent then continue end
-			hrp.Anchored = true
+		if step < remaining and runId == myId or starRunId == myId then
+			if active and hrp.Parent then
+				hrp.Anchored = false
+				task.wait(STEP_PAUSE)
+				if closed or not active or not hrp.Parent then continue end
+				waitForGround(hrp, myId)
+				if closed or not active or not hrp.Parent then continue end
+				hrp.Anchored = true
+			end
 		end
 	end
 
 	if hrp.Parent then
 		hrp.Anchored = false
-		if runId == myId and running and not closed then
+		local active = isStarLoop and starRunning and starRunId == myId or (not isStarLoop and running and runId == myId)
+		if active and not closed then
 			waitForGround(hrp, myId)
 		end
 	end
@@ -1017,8 +1095,10 @@ local function moveTo(hrp, targetOrGetter, myId)
 end
 
 --========================================================
--- Star Quest interaction trip
+-- Star Quest interaction
 --========================================================
+local doStarQuestTrip -- forward declaration
+
 doStarQuestTrip = function(hrp, myId)
 	local star = getStarNpc()
 	if not star then
@@ -1027,49 +1107,68 @@ doStarQuestTrip = function(hrp, myId)
 	end
 
 	setStatus(true, "Going 3 studs in front of Star...")
-	local targetPos = getStarFrontPosition(star)
-	local moveRes = moveTo(hrp, targetPos, myId)
+	local targetPos, starRef = getStarFrontPosition(star, hrp)
+	local moveRes = moveTo(hrp, targetPos, myId, true)
 	if moveRes ~= "arrived" then
 		setStatus(false, moveRes == "stopped" and "Stopped" or "Character died")
 		return false
 	end
 
-	-- Turn to face Star so line of sight / prompt works
-	local ref = getStarReferencePart(star)
-	if ref and hrp.Parent then
-		local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
-		if (facePos - hrp.Position).Magnitude > 0.1 then
-			hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+	-- Make sure we are unanchored, stopped, on the ground, facing Star
+	if hrp.Parent then
+		hrp.Anchored = false
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		local humanoid = hrp.Parent:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid:Move(Vector3.zero, false)
+		end
+		waitForGround(hrp, myId)
+		hrp.Anchored = false
+
+		local ref = starRef or getStarBodyPart(star)
+		if ref then
+			local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
+			if (facePos - hrp.Position).Magnitude > 0.1 then
+				hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+			end
 		end
 	end
 
 	task.wait(0.4)
-
 	setStatus(true, "Opening Star's UI...")
 
-	-- Retry StarPrompt every 0.5s until dialogue or Yes button appears
 	local elapsed = 0
 	local dialogueSeen = false
-	local lastPromptTry = -999
+	local lastTry = -999
 
 	while elapsed < DIALOGUE_TIMEOUT do
-		if closed or runId ~= myId or not running then return false end
+		if closed or starRunId ~= myId or not starRunning then return false end
 
 		if findDialogueGui() or findYesButtonInGui() then
 			dialogueSeen = true
 			break
 		end
 
-		if os.clock() - lastPromptTry >= PROMPT_RETRY_INTERVAL then
-			lastPromptTry = os.clock()
-			-- Re-face Star each retry in case physics moved us
-			if ref and hrp.Parent then
-				local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
-				if (facePos - hrp.Position).Magnitude > 0.1 then
-					hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+		if os.clock() - lastTry >= PROMPT_RETRY_INTERVAL then
+			lastTry = os.clock()
+			-- Stay on ground, keep facing Star
+			if hrp.Parent then
+				hrp.Anchored = false
+				local ref = starRef or getStarBodyPart(star)
+				if ref then
+					local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
+					if (facePos - hrp.Position).Magnitude > 0.1 then
+						hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+					end
 				end
 			end
-			activatePromptOnObject(star)
+
+			local prompt = getStarPrompt(star)
+			if prompt then
+				firePromptMethods(prompt)
+			else
+				activatePromptOnObject(star)
+			end
 		end
 
 		task.wait(0.1)
@@ -1077,14 +1176,17 @@ doStarQuestTrip = function(hrp, myId)
 	end
 
 	if not dialogueSeen then
-		setStatus(false, "Star UI did not open (prompt not triggered)")
+		setStatus(false, "Star UI did not open")
 		return false
 	end
 
-	-- Click Yes / Continue up to DIALOGUE_MAX_CLICKS times
+	task.wait(0.4)
+
+	-- Click Yes / Continue until dialogue closes
 	local clicks = 0
 	for i = 1, DIALOGUE_MAX_CLICKS do
-		if closed or runId ~= myId or not running then return false end
+		if closed or starRunId ~= myId or not starRunning then return false end
+
 		local btn = findYesButtonInGui()
 		if not btn then
 			if clicks == 0 then
@@ -1093,12 +1195,12 @@ doStarQuestTrip = function(hrp, myId)
 			end
 			break
 		end
+
 		fireGuiButton(btn)
 		clicks += 1
 		setStatus(true, "Star: clicked Yes (" .. clicks .. ")")
-		task.wait(0.4)
+		task.wait(0.45)
 
-		-- If dialogue closed after clicking Yes, we're done
 		if not findDialogueGui() and not findYesButtonInGui() then
 			break
 		end
@@ -1122,7 +1224,7 @@ local function doShopTrip(hrp, myId)
 	end
 
 	setStatus(true, "Going to ShopPad...")
-	local moveRes = moveTo(hrp, getPivotPosition(shopPad) + SHOP_HOVER, myId)
+	local moveRes = moveTo(hrp, getPivotPosition(shopPad) + SHOP_HOVER, myId, false)
 	if moveRes ~= "arrived" then
 		setStatus(false, moveRes == "stopped" and "Stopped" or "Character died")
 		return false
@@ -1207,26 +1309,42 @@ local function doShopTrip(hrp, myId)
 end
 
 --========================================================
--- Main loop
+-- Star Quest loop
 --========================================================
-local function runLoop(myId)
-	if autoStarQuest and not starQuestDoneThisRun then
+local function starFarmLoop(myId)
+	while starRunning and starRunId == myId and not closed do
 		local character = player.Character
 		local hrp = character and character:FindFirstChild("HumanoidRootPart")
-		if hrp then
-			local ok = doStarQuestTrip(hrp, myId)
-			if closed or runId ~= myId or not running then
-				setStatus(false, "Stopped")
-				setRunning(false)
-				return
-			end
-			if ok then
-				starQuestDoneThisRun = true
-				setStatus(true, "Star quest started! Resuming farm")
-			end
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not hrp or not humanoid or humanoid.Health <= 0 then
+			setStatus(false, "Character not ready")
+			break
+		end
+
+		local ok = doStarQuestTrip(hrp, myId)
+		if closed or starRunId ~= myId or not starRunning then
+			break
+		end
+
+		if ok then
+			setStatus(true, "Star quest accepted!")
+			break
+		else
+			-- Retry after a short pause if it failed to open
+			task.wait(1)
+			break
 		end
 	end
 
+	if starRunId == myId and not closed then
+		setStarRunning(false)
+	end
+end
+
+--========================================================
+-- Main cane farm loop
+--========================================================
+local function runLoop(myId)
 	while running and runId == myId and not closed do
 		local character = player.Character
 		local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -1257,7 +1375,7 @@ local function runLoop(myId)
 				return p + DEPOSIT_HOVER
 			end
 
-			local result = moveTo(hrp, getter, myId)
+			local result = moveTo(hrp, getter, myId, false)
 			if result ~= "arrived" then
 				setStatus(false, result == "stopped" and "Stopped" or "Character died")
 				break
@@ -1291,7 +1409,7 @@ local function runLoop(myId)
 
 		else
 			setStatus(true, "Moving to next cane...")
-			local result = moveTo(hrp, getPivotPosition(cane) + HOVER, myId)
+			local result = moveTo(hrp, getPivotPosition(cane) + HOVER, myId, false)
 			if result ~= "arrived" then
 				setStatus(false, result == "stopped" and "Stopped" or "Character died")
 				break
@@ -1310,6 +1428,7 @@ local function runLoop(myId)
 	end
 end
 
+-- Main farm button
 addConn(toggleButton.MouseButton1Click:Connect(function()
 	if closed then return end
 	if running then
@@ -1318,19 +1437,47 @@ addConn(toggleButton.MouseButton1Click:Connect(function()
 		stopTween()
 		setStatus(false, "Stopped")
 	else
+		if starRunning then
+			starRunId += 1
+			setStarRunning(false)
+			stopTween()
+		end
 		runId += 1
-		starQuestDoneThisRun = false
 		setRunning(true)
 		setStatus(true, "Starting...")
 		task.spawn(runLoop, runId)
 	end
 end))
 
+-- Dedicated Star Quest farm button
+addConn(starFarmButton.MouseButton1Click:Connect(function()
+	if closed then return end
+	if starRunning then
+		starRunId += 1
+		setStarRunning(false)
+		stopTween()
+		setStatus(false, "Star Quest stopped")
+	else
+		if running then
+			runId += 1
+			setRunning(false)
+			stopTween()
+		end
+		starRunId += 1
+		setStarRunning(true)
+		setStatus(true, "Starting Star Quest...")
+		task.spawn(starFarmLoop, starRunId)
+	end
+end))
+
+-- Cleanup on script unload/close only (not called by the X button anymore)
 local function closeGui()
 	if closed then return end
 	closed = true
 	running = false
+	starRunning = false
 	runId += 1
+	starRunId += 1
 	stopTween()
 
 	local character = player.Character
@@ -1344,16 +1491,15 @@ local function closeGui()
 	screenGui:Destroy()
 end
 
-addConn(closeButton.MouseButton1Click:Connect(closeGui))
-
 addConn(player.CharacterAdded:Connect(function()
 	if closed then return end
 	runId += 1
+	starRunId += 1
 	stopTween()
 	table.clear(collected)
 	collectedCount = 0
-	starQuestDoneThisRun = false
 	setRunning(false)
+	setStarRunning(false)
 	updateInfo()
 	setStatus(true, "Press Start")
 	status.TextColor3 = Color3.new(1, 1, 1)
