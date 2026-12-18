@@ -1,0 +1,1290 @@
+-- LocalScript in StarterPlayerScripts
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+
+local VERSION = "1.10"
+local MIN_SPEED, MAX_SPEED = 16, 50
+local DEFAULT_SPEED = 35
+local DEFAULT_MAX_CANES = 400
+local MAX_CANES_LIMIT = 400
+local STEP_DISTANCE = 10
+local STEP_PAUSE = 0.1
+local MAX_UP = 10
+local GROUND_TIMEOUT = 3
+local DEPOSIT_WAIT = 1.0
+local REACHED_DISTANCE = 0.5
+local HOVER = Vector3.new(0, 3, 0)
+local DEPOSIT_HOVER = Vector3.new(0, 3, 0)
+local SHOP_HOVER = Vector3.new(0, 3, 0)
+local STAR_HOVER = Vector3.new(0, 3, 0)
+
+local SHOP_OPEN_TIMEOUT = 3
+local SHOP_BUY_DELAY = 0.2
+local SHOP_BATCH_DELAY = 0.3
+local SHOP_NO_RED_CONFIRMATIONS = 4
+local SHOP_MAX_TIME = 60
+local SHOP_MAX_CLICKS = 200
+
+local DIALOGUE_TIMEOUT = 4
+local DIALOGUE_MAX_CLICKS = 6
+
+local FALLBACK_DEPOSIT_POS = Vector3.new(-42, 0.35, 0)
+
+local padOptions = { "santa", "north" }
+local padLabels = { santa = "Santa Pad", north = "North Pole" }
+local padIndex = 1
+local selectedPad = padOptions[padIndex]
+
+local speed = DEFAULT_SPEED
+local maxCanes = DEFAULT_MAX_CANES
+local running = false
+local closed = false
+local runId = 0
+local activeTween = nil
+local collected = {}
+local collectedCount = 0
+local connections = {}
+
+local cachedSantaPos = nil
+local autoShop = true
+local autoStarQuest = true
+local starQuestDoneThisRun = false
+
+local doStarQuestTrip -- forward declaration
+
+local function addConn(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+--========================================================
+-- Basic helpers
+--========================================================
+local function getPivotPosition(obj)
+	if obj:IsA("Model") then
+		return obj:GetPivot().Position
+	elseif obj:IsA("BasePart") then
+		return obj.Position
+	end
+	return Vector3.new()
+end
+
+local function getChristmasMap()
+	return workspace:FindFirstChild("ChristmasMap")
+end
+
+local function getPadByName(which)
+	local map = getChristmasMap()
+	if not map then return nil end
+	if which == "santa" then
+		local stage = map:FindFirstChild("SantaStage")
+		return stage and stage:FindFirstChild("DepositPad")
+	elseif which == "north" then
+		local pole = map:FindFirstChild("NorthPole")
+		return pole and pole:FindFirstChild("NorthDepositPad")
+	end
+	return nil
+end
+
+local function getShopPad()
+	local map = getChristmasMap()
+	if map then
+		local pad = map:FindFirstChild("ShopPad")
+		if pad then return pad end
+	end
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if (obj:IsA("BasePart") or obj:IsA("Model")) and string.lower(obj.Name) == "shoppad" then
+			return obj
+		end
+	end
+	return nil
+end
+
+-- Exact Star NPC lookup:
+-- Workspace.ChristmasMap.StarCabin.Star -> Label -> PromptPoint -> StarPrompt
+local function getStarNpc()
+	local map = getChristmasMap()
+
+	-- 1. Exact known path from Explorer
+	if map then
+		local cabin = map:FindFirstChild("StarCabin")
+		if cabin then
+			local star = cabin:FindFirstChild("Star")
+			if star then return star end
+		end
+		local direct = map:FindFirstChild("Star")
+		if direct then return direct end
+	end
+
+	-- 2. Search workspace for StarCabin -> Star
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Model") and string.lower(obj.Name) == "starcabin" then
+			local star = obj:FindFirstChild("Star")
+			if star then return star end
+		end
+	end
+
+	-- 3. General fallback: any Star / StarNPC object that has StarPrompt or PromptPoint
+	local searchRoot = map or workspace
+	for _, obj in ipairs(searchRoot:GetDescendants()) do
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			local n = string.lower(obj.Name)
+			if n == "star" or n == "starnpc" or n == "npcstar" then
+				local hasPrompt = false
+				for _, d in ipairs(obj:GetDescendants()) do
+					if d:IsA("ProximityPrompt") or d:IsA("ClickDetector") then
+						hasPrompt = true
+						break
+					end
+				end
+				if hasPrompt or obj:FindFirstChildOfClass("Humanoid") then
+					return obj
+				end
+			end
+		end
+	end
+
+	return nil
+end
+
+-- Gets the best position to walk to on Star (Label part if present)
+local function getStarPosition(star)
+	if not star then return Vector3.new() end
+	if star:IsA("Model") then
+		local label = star:FindFirstChild("Label")
+		if label and label:IsA("BasePart") then
+			return label.Position
+		end
+		if star.PrimaryPart then
+			return star.PrimaryPart.Position
+		end
+		return star:GetPivot().Position
+	elseif star:IsA("BasePart") then
+		return star.Position
+	end
+	return Vector3.new()
+end
+
+local function resolveDepositTarget()
+	local selected = getPadByName(selectedPad)
+	if selected then
+		local pos = getPivotPosition(selected)
+		if selectedPad == "santa" then cachedSantaPos = pos end
+		return pos, selected.Name, selected
+	end
+
+	local santa = getPadByName("santa")
+	if santa then
+		local pos = getPivotPosition(santa)
+		cachedSantaPos = pos
+		return pos, santa.Name, santa
+	end
+
+	if cachedSantaPos then
+		return cachedSantaPos, "Santa Pad (cached)", nil
+	end
+
+	return FALLBACK_DEPOSIT_POS, "Fallback", nil
+end
+
+local function getCanesList()
+	local direct = workspace:FindFirstChild("Canes")
+	if direct then return direct:GetChildren() end
+
+	local map = getChristmasMap()
+	if map then
+		local folder = map:FindFirstChild("Canes") or map:FindFirstChild("CandyCanes")
+		if folder then return folder:GetChildren() end
+	end
+
+	local list = {}
+	local root = map or workspace
+	for _, obj in ipairs(root:GetDescendants()) do
+		if obj:IsA("BasePart") or obj:IsA("Model") then
+			local name = string.lower(obj.Name)
+			if string.find(name, "cane", 1, true) and not string.find(name, "pad", 1, true) then
+				local parentIsCane = obj.Parent and string.find(string.lower(obj.Parent.Name), "cane", 1, true)
+				if not parentIsCane then
+					table.insert(list, obj)
+				end
+			end
+		end
+	end
+	return list
+end
+
+local function getShopGui()
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+
+	local hud = pg:FindFirstChild("ChristmasHud")
+	if hud then
+		local shop = hud:FindFirstChild("Shop")
+		if shop then return shop end
+		local reward = hud:FindFirstChild("RewardShop")
+		if reward then return reward end
+	end
+
+	for _, obj in ipairs(pg:GetDescendants()) do
+		if obj:IsA("ScreenGui") or obj:IsA("GuiObject") then
+			local n = string.lower(obj.Name)
+			if n == "shop" or n == "rewardshop" or string.find(n, "shop", 1, true) then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+local function isGuiOpen(gui)
+	if not gui then return false end
+	if gui:IsA("ScreenGui") then
+		return gui.Enabled
+	elseif gui:IsA("GuiObject") then
+		return gui.Visible
+	end
+	return false
+end
+
+--========================================================
+-- Dialogue handling (Star quest prompt: Yes / No)
+--========================================================
+local function fireGuiButton(btn)
+	if not btn or not btn:IsA("GuiButton") then return false end
+	local fired = false
+
+	if firesignal then
+		pcall(function() firesignal(btn.MouseButton1Click) end)
+		fired = true
+		pcall(function() firesignal(btn.Activated) end)
+		pcall(function() firesignal(btn.MouseButton1Down) end)
+	end
+
+	if not fired then
+		pcall(function()
+			if btn.MouseButton1Click and btn.MouseButton1Click.Fire then
+				btn.MouseButton1Click:Fire()
+				fired = true
+			end
+		end)
+	end
+	return fired
+end
+
+local function getButtonText(btn)
+	local parts = {}
+	if (btn:IsA("TextButton") or btn:IsA("TextLabel")) and btn.Text then
+		table.insert(parts, tostring(btn.Text))
+	end
+	for _, d in ipairs(btn:GetDescendants()) do
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
+			table.insert(parts, tostring(d.Text))
+		end
+	end
+	return string.lower(table.concat(parts, " "))
+end
+
+local function findYesButtonInGui()
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+
+	for _, obj in ipairs(pg:GetDescendants()) do
+		if obj:IsA("GuiButton") and obj.Visible then
+			local txt = getButtonText(obj)
+			local trimmed = txt:match("^%s*(.-)%s*$") or ""
+			local name = string.lower(tostring(obj.Name or ""))
+			if trimmed == "yes" or trimmed == "accept" or trimmed == "sure"
+				or trimmed == "help" or trimmed == "okay" or trimmed == "ok"
+				or trimmed == "continue" or trimmed == "next"
+				or name == "yes" or name == "yesbutton"
+			then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+local function findDialogueGui()
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then return nil end
+	for _, obj in ipairs(pg:GetDescendants()) do
+		if obj:IsA("GuiObject") and obj.Visible then
+			local hasStarText = false
+			local hasYesButton = false
+			for _, d in ipairs(obj:GetDescendants()) do
+				if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
+					local t = string.lower(d.Text)
+					if string.find(t, "star", 1, true) and (string.find(t, "help", 1, true) or string.find(t, "hello", 1, true) or string.find(t, "quest", 1, true)) then
+						hasStarText = true
+					end
+					if t == "yes" then
+						hasYesButton = true
+					end
+				end
+			end
+			if hasStarText and hasYesButton then
+				return obj
+			end
+		end
+	end
+	return nil
+end
+
+--========================================================
+-- Prompt activation (generalized)
+--========================================================
+local function activatePromptOnObject(target)
+	if not target then return false end
+
+	local prompt = nil
+	for _, obj in ipairs(target:GetDescendants()) do
+		if obj:IsA("ProximityPrompt") then
+			prompt = obj
+			break
+		end
+	end
+
+	if prompt then
+		pcall(function()
+			prompt.MaxActivationDistance = math.max(prompt.MaxActivationDistance or 10, 100)
+			prompt.RequiresLineOfSight = false
+			prompt.Enabled = true
+		end)
+
+		if fireproximityprompt then
+			local ok = pcall(fireproximityprompt, prompt)
+			if ok then return true end
+		end
+
+		local hold = prompt.HoldDuration or 0
+		pcall(function() prompt:InputHoldBegin() end)
+		task.wait(math.max(hold, 0.1) + 0.08)
+		pcall(function() prompt:InputHoldEnd() end)
+
+		if firesignal then
+			pcall(firesignal, prompt.PromptButtonHoldBegan)
+			task.wait(math.max(hold, 0.1))
+			pcall(firesignal, prompt.PromptButtonHoldEnded)
+		end
+		return true
+	end
+
+	-- ClickDetector fallback
+	for _, obj in ipairs(target:GetDescendants()) do
+		if obj:IsA("ClickDetector") then
+			if fireclickdetector then
+				local ok = pcall(fireclickdetector, obj)
+				if ok then return true end
+			end
+			pcall(function()
+				if obj.MouseClick and obj.MouseClick.Fire then
+					obj.MouseClick:Fire()
+				end
+			end)
+			return true
+		end
+	end
+
+	return false
+end
+
+--========================================================
+-- Shop color / text analysis (from v1.8)
+--========================================================
+local function isRedColor(color)
+	return color.R > 0.5 and (color.R - color.G) > 0.15 and (color.R - color.B) > 0.15
+end
+
+local function isGrayColor(color)
+	local maxC = math.max(color.R, color.G, color.B)
+	local minC = math.min(color.R, color.G, color.B)
+	if (maxC - minC) >= 0.12 then return false end
+	if maxC > 0.85 then return false end
+	if maxC < 0.25 then return false end
+	return true
+end
+
+local function isPriceLikeText(text)
+	if not text then return false end
+	local trimmed = tostring(text):match("^%s*(.-)%s*$")
+	if not trimmed or #trimmed == 0 then return false end
+	return trimmed:match("^%d[%d,]*$") ~= nil
+end
+
+local function parsePrice(text)
+	local cleaned = tostring(text or ""):gsub(",", ""):gsub("%s", "")
+	return tonumber(cleaned) or math.huge
+end
+
+local function isCloseLikeText(text)
+	text = string.lower(tostring(text or ""))
+	return text == "x"
+		or text == "close"
+		or text == "exit"
+		or text == "back"
+		or text == "cancel"
+		or string.find(text, "close", 1, true) ~= nil
+		or string.find(text, "exit", 1, true) ~= nil
+		or string.find(text, "cancel", 1, true) ~= nil
+end
+
+local function findPriceAndColor(btn)
+	local priceLabel, priceText = nil, nil
+	if btn:IsA("TextButton") and btn.Text and isPriceLikeText(btn.Text) then
+		priceLabel, priceText = btn, btn.Text
+	end
+	if not priceLabel then
+		for _, d in ipairs(btn:GetDescendants()) do
+			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+				if d.Text and isPriceLikeText(d.Text) then
+					priceLabel = d
+					priceText = d.Text
+					break
+				end
+			end
+		end
+	end
+	if not priceLabel then return nil, nil end
+
+	local current = priceLabel
+	local steps = 0
+	while current and steps < 6 do
+		if current:IsA("GuiObject") and current.BackgroundTransparency < 0.9 then
+			local c = current.BackgroundColor3
+			if isRedColor(c) or isGrayColor(c) then
+				return priceText, c
+			end
+		end
+		current = current.Parent
+		steps += 1
+	end
+	return priceText, nil
+end
+
+local function findRedBuyButtons(shopGui)
+	local results = {}
+	local seen = {}
+	for _, obj in ipairs(shopGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and obj.Visible and not seen[obj] then
+			local nameLower = string.lower(obj.Name or "")
+			if not isCloseLikeText(nameLower) then
+				local priceText, color = findPriceAndColor(obj)
+				if priceText and color and isRedColor(color) then
+					seen[obj] = true
+					table.insert(results, {
+						btn = obj,
+						price = parsePrice(priceText),
+						priceText = priceText,
+					})
+				end
+			end
+		end
+	end
+	table.sort(results, function(a, b) return a.price < b.price end)
+	return results
+end
+
+local function findAllBuyButtons(shopGui)
+	local all = {}
+	for _, obj in ipairs(shopGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and obj.Visible then
+			local nameLower = string.lower(obj.Name or "")
+			if not isCloseLikeText(nameLower) then
+				local priceText, color = findPriceAndColor(obj)
+				if priceText and color then
+					table.insert(all, {
+						btn = obj,
+						price = parsePrice(priceText),
+						priceText = priceText,
+						color = color,
+						isRed = isRedColor(color),
+						isGray = isGrayColor(color),
+					})
+				end
+			end
+		end
+	end
+	return all
+end
+
+local function closeShopGui()
+	local shopGui = getShopGui()
+	if not shopGui or not isGuiOpen(shopGui) then return end
+	for _, obj in ipairs(shopGui:GetDescendants()) do
+		if obj:IsA("GuiButton") and obj.Visible then
+			local nameLower = string.lower(obj.Name or "")
+			if isCloseLikeText(nameLower) then
+				fireGuiButton(obj)
+				task.wait(0.15)
+				return
+			end
+			if obj:IsA("TextButton") and isCloseLikeText(obj.Text) then
+				fireGuiButton(obj)
+				task.wait(0.15)
+				return
+			end
+		end
+	end
+end
+
+--========================================================
+-- GUI
+--========================================================
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CaneGui"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = player:WaitForChild("PlayerGui")
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(300, 346)
+frame.AnchorPoint = Vector2.new(0.5, 0.5)
+frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = screenGui
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 30)
+titleBar.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+titleBar.BorderSizePixel = 0
+titleBar.Active = true
+titleBar.Parent = frame
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Size = UDim2.new(1, -40, 1, 0)
+titleLabel.Position = UDim2.new(0, 10, 0, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
+titleLabel.TextScaled = true
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.Text = "= Candy Cane Rush = v" .. VERSION
+titleLabel.Parent = titleBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Size = UDim2.new(0, 30, 1, 0)
+closeButton.Position = UDim2.new(1, -30, 0, 0)
+closeButton.BackgroundColor3 = Color3.fromRGB(150, 30, 30)
+closeButton.BorderSizePixel = 0
+closeButton.TextColor3 = Color3.new(1, 1, 1)
+closeButton.TextScaled = true
+closeButton.Font = Enum.Font.GothamBold
+closeButton.Text = "X"
+closeButton.Parent = titleBar
+
+local toggleButton = Instance.new("TextButton")
+toggleButton.Size = UDim2.new(0.9, 0, 0, 42)
+toggleButton.Position = UDim2.new(0.05, 0, 0, 40)
+toggleButton.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+toggleButton.TextColor3 = Color3.new(1, 1, 1)
+toggleButton.TextScaled = true
+toggleButton.Font = Enum.Font.GothamBold
+toggleButton.Text = "Start"
+toggleButton.Parent = frame
+
+local infoLabel = Instance.new("TextLabel")
+infoLabel.Size = UDim2.new(0.9, 0, 0, 22)
+infoLabel.Position = UDim2.new(0.05, 0, 0, 92)
+infoLabel.BackgroundTransparency = 1
+infoLabel.TextColor3 = Color3.new(1, 1, 1)
+infoLabel.TextScaled = true
+infoLabel.Font = Enum.Font.Gotham
+infoLabel.Parent = frame
+
+local track = Instance.new("Frame")
+track.Size = UDim2.new(0.9, 0, 0, 8)
+track.Position = UDim2.new(0.05, 0, 0, 130)
+track.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
+track.BorderSizePixel = 0
+track.Active = true
+track.Parent = frame
+
+local fill = Instance.new("Frame")
+fill.Size = UDim2.new(0, 0, 1, 0)
+fill.BackgroundColor3 = Color3.fromRGB(80, 200, 255)
+fill.BorderSizePixel = 0
+fill.Parent = track
+
+local knob = Instance.new("Frame")
+knob.Size = UDim2.fromOffset(18, 18)
+knob.AnchorPoint = Vector2.new(0.5, 0.5)
+knob.Position = UDim2.new(0, 0, 0.5, 0)
+knob.BackgroundColor3 = Color3.new(1, 1, 1)
+knob.BorderSizePixel = 0
+knob.Parent = track
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(0.9, 0, 0, 30)
+status.Position = UDim2.new(0.05, 0, 0, 160)
+status.BackgroundTransparency = 1
+status.TextColor3 = Color3.new(1, 1, 1)
+status.TextScaled = true
+status.Font = Enum.Font.Gotham
+status.Text = "Press Start"
+status.Parent = frame
+
+local maxLabel = Instance.new("TextLabel")
+maxLabel.Size = UDim2.new(0.5, 0, 0, 28)
+maxLabel.Position = UDim2.new(0.05, 0, 0, 196)
+maxLabel.BackgroundTransparency = 1
+maxLabel.TextColor3 = Color3.new(1, 1, 1)
+maxLabel.TextScaled = true
+maxLabel.TextXAlignment = Enum.TextXAlignment.Left
+maxLabel.Font = Enum.Font.Gotham
+maxLabel.Text = "Max canes:"
+maxLabel.Parent = frame
+
+local maxBox = Instance.new("TextBox")
+maxBox.Size = UDim2.new(0.4, 0, 0, 28)
+maxBox.Position = UDim2.new(0.55, 0, 0, 196)
+maxBox.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
+maxBox.BorderSizePixel = 0
+maxBox.TextColor3 = Color3.new(1, 1, 1)
+maxBox.TextScaled = true
+maxBox.Font = Enum.Font.GothamBold
+maxBox.ClearTextOnFocus = false
+maxBox.Text = tostring(maxCanes)
+maxBox.Parent = frame
+
+local padLabel = Instance.new("TextLabel")
+padLabel.Size = UDim2.new(0.5, 0, 0, 28)
+padLabel.Position = UDim2.new(0.05, 0, 0, 230)
+padLabel.BackgroundTransparency = 1
+padLabel.TextColor3 = Color3.new(1, 1, 1)
+padLabel.TextScaled = true
+padLabel.TextXAlignment = Enum.TextXAlignment.Left
+padLabel.Font = Enum.Font.Gotham
+padLabel.Text = "Deposit:"
+padLabel.Parent = frame
+
+local padButton = Instance.new("TextButton")
+padButton.Size = UDim2.new(0.4, 0, 0, 28)
+padButton.Position = UDim2.new(0.55, 0, 0, 230)
+padButton.BackgroundColor3 = Color3.fromRGB(50, 100, 180)
+padButton.BorderSizePixel = 0
+padButton.TextColor3 = Color3.new(1, 1, 1)
+padButton.TextScaled = true
+padButton.Font = Enum.Font.GothamBold
+padButton.Text = padLabels[selectedPad]
+padButton.Parent = frame
+
+local shopRowLabel = Instance.new("TextLabel")
+shopRowLabel.Size = UDim2.new(0.5, 0, 0, 28)
+shopRowLabel.Position = UDim2.new(0.05, 0, 0, 264)
+shopRowLabel.BackgroundTransparency = 1
+shopRowLabel.TextColor3 = Color3.new(1, 1, 1)
+shopRowLabel.TextScaled = true
+shopRowLabel.TextXAlignment = Enum.TextXAlignment.Left
+shopRowLabel.Font = Enum.Font.Gotham
+shopRowLabel.Text = "Auto Shop:"
+shopRowLabel.Parent = frame
+
+local shopToggleButton = Instance.new("TextButton")
+shopToggleButton.Size = UDim2.new(0.4, 0, 0, 28)
+shopToggleButton.Position = UDim2.new(0.55, 0, 0, 264)
+shopToggleButton.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+shopToggleButton.BorderSizePixel = 0
+shopToggleButton.TextColor3 = Color3.new(1, 1, 1)
+shopToggleButton.TextScaled = true
+shopToggleButton.Font = Enum.Font.GothamBold
+shopToggleButton.Text = "On"
+shopToggleButton.Parent = frame
+
+local starRowLabel = Instance.new("TextLabel")
+starRowLabel.Size = UDim2.new(0.5, 0, 0, 28)
+starRowLabel.Position = UDim2.new(0.05, 0, 0, 298)
+starRowLabel.BackgroundTransparency = 1
+starRowLabel.TextColor3 = Color3.new(1, 1, 1)
+starRowLabel.TextScaled = true
+starRowLabel.TextXAlignment = Enum.TextXAlignment.Left
+starRowLabel.Font = Enum.Font.Gotham
+starRowLabel.Text = "Star Quest:"
+starRowLabel.Parent = frame
+
+local starToggleButton = Instance.new("TextButton")
+starToggleButton.Size = UDim2.new(0.4, 0, 0, 28)
+starToggleButton.Position = UDim2.new(0.55, 0, 0, 298)
+starToggleButton.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+starToggleButton.BorderSizePixel = 0
+starToggleButton.TextColor3 = Color3.new(1, 1, 1)
+starToggleButton.TextScaled = true
+starToggleButton.Font = Enum.Font.GothamBold
+starToggleButton.Text = "On"
+starToggleButton.Parent = frame
+
+local function updateInfo()
+	infoLabel.Text = "Speed: " .. speed .. " SPS   Canes: " .. collectedCount .. "/" .. maxCanes
+end
+
+local function setStatus(success, message)
+	if closed then return end
+	status.Text = message
+	status.TextColor3 = success and Color3.fromRGB(80, 255, 80) or Color3.fromRGB(255, 80, 80)
+end
+
+local function setRunning(state)
+	if closed then return end
+	running = state
+	toggleButton.Text = running and "Stop" or "Start"
+	toggleButton.BackgroundColor3 = running and Color3.fromRGB(200, 40, 40) or Color3.fromRGB(40, 160, 60)
+end
+
+local function applyMaxCanes(text)
+	local n = math.floor(tonumber(text) or 0)
+	if n >= 1 then
+		maxCanes = math.clamp(n, 1, MAX_CANES_LIMIT)
+	end
+	maxBox.Text = tostring(maxCanes)
+	updateInfo()
+end
+
+addConn(maxBox.FocusLost:Connect(function()
+	if closed then return end
+	applyMaxCanes(maxBox.Text)
+end))
+
+addConn(padButton.MouseButton1Click:Connect(function()
+	if closed then return end
+	padIndex = (padIndex % #padOptions) + 1
+	selectedPad = padOptions[padIndex]
+	padButton.Text = padLabels[selectedPad]
+	setStatus(true, "Deposit: " .. padLabels[selectedPad])
+end))
+
+addConn(shopToggleButton.MouseButton1Click:Connect(function()
+	if closed then return end
+	autoShop = not autoShop
+	shopToggleButton.Text = autoShop and "On" or "Off"
+	shopToggleButton.BackgroundColor3 = autoShop and Color3.fromRGB(40, 160, 60) or Color3.fromRGB(120, 50, 50)
+	setStatus(true, "Auto Shop: " .. (autoShop and "On" or "Off"))
+end))
+
+addConn(starToggleButton.MouseButton1Click:Connect(function()
+	if closed then return end
+	autoStarQuest = not autoStarQuest
+	starToggleButton.Text = autoStarQuest and "On" or "Off"
+	starToggleButton.BackgroundColor3 = autoStarQuest and Color3.fromRGB(40, 160, 60) or Color3.fromRGB(120, 50, 50)
+	setStatus(true, "Star Quest: " .. (autoStarQuest and "On" or "Off"))
+	if autoStarQuest and running and doStarQuestTrip then
+		task.spawn(function()
+			local myId = runId
+			local character = player.Character
+			local hrp = character and character:FindFirstChild("HumanoidRootPart")
+			if hrp then
+				doStarQuestTrip(hrp, myId)
+			end
+		end)
+	end
+end))
+
+local function setSliderAlpha(alpha)
+	alpha = math.clamp(alpha, 0, 1)
+	speed = math.round(MIN_SPEED + alpha * (MAX_SPEED - MIN_SPEED))
+	fill.Size = UDim2.new(alpha, 0, 1, 0)
+	knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+	updateInfo()
+end
+
+setSliderAlpha((speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED))
+
+local sliderDragging = false
+local frameDragging = false
+local dragStartInput = Vector2.new()
+local dragStartCenter = Vector2.new()
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+local function isMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch
+end
+
+addConn(track.InputBegan:Connect(function(input)
+	if isPress(input) then
+		sliderDragging = true
+		setSliderAlpha((input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X)
+	end
+end))
+
+addConn(titleBar.InputBegan:Connect(function(input)
+	if isPress(input) then
+		frameDragging = true
+		dragStartInput = Vector2.new(input.Position.X, input.Position.Y)
+		dragStartCenter = frame.AbsolutePosition + frame.AbsoluteSize / 2
+	end
+end))
+
+addConn(UserInputService.InputChanged:Connect(function(input)
+	if closed or not isMove(input) then return end
+	if sliderDragging then
+		setSliderAlpha((input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X)
+	end
+	if frameDragging then
+		local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStartInput
+		local newCenter = dragStartCenter + delta
+		local viewport = workspace.CurrentCamera.ViewportSize
+		local halfW, halfH = frame.AbsoluteSize.X / 2, frame.AbsoluteSize.Y / 2
+		newCenter = Vector2.new(
+			math.clamp(newCenter.X, halfW, viewport.X - halfW),
+			math.clamp(newCenter.Y, halfH, viewport.Y - halfH)
+		)
+		frame.Position = UDim2.fromOffset(newCenter.X, newCenter.Y)
+	end
+end))
+
+addConn(UserInputService.InputEnded:Connect(function(input)
+	if isPress(input) then
+		sliderDragging = false
+		frameDragging = false
+	end
+end))
+
+--========================================================
+-- Movement
+--========================================================
+local function getNextCane(hrp)
+	local best, bestDist = nil, math.huge
+	local fromPos = hrp.Position
+	for _, cane in ipairs(getCanesList()) do
+		if (cane:IsA("BasePart") or cane:IsA("Model")) and not collected[cane] then
+			if cane:IsDescendantOf(workspace) then
+				local pos = getPivotPosition(cane)
+				if pos.Y - fromPos.Y <= MAX_UP then
+					local dist = (pos - fromPos).Magnitude
+					if dist < bestDist then
+						best, bestDist = cane, dist
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function stopTween()
+	if activeTween then
+		activeTween:Cancel()
+		activeTween = nil
+	end
+end
+
+local function waitForGround(hrp, myId)
+	local humanoid = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return false end
+
+	task.wait()
+
+	local elapsed = 0
+	local lastY = hrp.Position.Y
+	local settledFrames = 0
+
+	while elapsed < GROUND_TIMEOUT do
+		if closed or (myId and runId ~= myId) or not hrp.Parent then return false end
+		if humanoid.Health <= 0 then return false end
+		local pos = hrp.Position
+		local velY = hrp.AssemblyLinearVelocity.Y
+		local onFloor = humanoid.FloorMaterial ~= Enum.Material.Air
+		local notFalling = math.abs(velY) < 0.5 and math.abs(pos.Y - lastY) < 0.1
+		if onFloor and notFalling then
+			settledFrames += 1
+			if settledFrames >= 2 then return true end
+		else
+			settledFrames = 0
+		end
+		lastY = pos.Y
+		elapsed += task.wait()
+	end
+	return false
+end
+
+local function moveTo(hrp, targetOrGetter, myId)
+	local result = "arrived"
+	hrp.Anchored = true
+
+	while true do
+		if closed or runId ~= myId or not running then
+			result = "stopped"
+			break
+		end
+		if not hrp.Parent then
+			result = "dead"
+			break
+		end
+
+		local targetPos = targetOrGetter
+		if type(targetOrGetter) == "function" then
+			targetPos = targetOrGetter()
+		end
+		if not targetPos then
+			result = "stopped"
+			break
+		end
+
+		local current = hrp.Position
+		local offset = targetPos - current
+		local remaining = offset.Magnitude
+		if remaining <= REACHED_DISTANCE then break end
+
+		local step = math.min(STEP_DISTANCE, remaining)
+		local segTarget = current + offset.Unit * step
+		local duration = math.max(step / speed, 0.05)
+
+		local tween = TweenService:Create(hrp, TweenInfo.new(duration, Enum.EasingStyle.Linear), {
+			CFrame = CFrame.new(segTarget) * hrp.CFrame.Rotation,
+		})
+		activeTween = tween
+		tween:Play()
+		tween.Completed:Wait()
+		activeTween = nil
+
+		if step < remaining and runId == myId and running and not closed and hrp.Parent then
+			hrp.Anchored = false
+			task.wait(STEP_PAUSE)
+			if closed or runId ~= myId or not running or not hrp.Parent then continue end
+			waitForGround(hrp, myId)
+			if closed or runId ~= myId or not running or not hrp.Parent then continue end
+			hrp.Anchored = true
+		end
+	end
+
+	if hrp.Parent then
+		hrp.Anchored = false
+		if runId == myId and running and not closed then
+			waitForGround(hrp, myId)
+		end
+	end
+	return result
+end
+
+--========================================================
+-- Star Quest interaction trip
+--========================================================
+doStarQuestTrip = function(hrp, myId)
+	local star = getStarNpc()
+	if not star then
+		setStatus(false, "Star NPC not found")
+		return false
+	end
+
+	setStatus(true, "Going to Star...")
+	local moveRes = moveTo(hrp, getStarPosition(star) + STAR_HOVER, myId)
+	if moveRes ~= "arrived" then
+		setStatus(false, moveRes == "stopped" and "Stopped" or "Character died")
+		return false
+	end
+
+	task.wait(0.3)
+	setStatus(true, "Talking to Star...")
+	activatePromptOnObject(star)
+
+	-- Wait for dialogue / Yes button; retry prompt once if needed
+	local elapsed = 0
+	local dialogueSeen = false
+	local retried = false
+	while elapsed < DIALOGUE_TIMEOUT do
+		if closed or runId ~= myId or not running then return false end
+		local dlg = findDialogueGui()
+		if dlg then
+			dialogueSeen = true
+			break
+		end
+		local yesBtn = findYesButtonInGui()
+		if yesBtn then
+			dialogueSeen = true
+			break
+		end
+		if not retried and elapsed >= 1.5 then
+			retried = true
+			activatePromptOnObject(star)
+		end
+		task.wait(0.1)
+		elapsed += 0.1
+	end
+
+	if not dialogueSeen then
+		setStatus(false, "Star dialogue not found")
+		return false
+	end
+
+	-- Click Yes / Continue up to DIALOGUE_MAX_CLICKS times
+	local clicks = 0
+	for i = 1, DIALOGUE_MAX_CLICKS do
+		if closed or runId ~= myId or not running then return false end
+		local btn = findYesButtonInGui()
+		if not btn then
+			if clicks == 0 then
+				setStatus(false, "Yes button not found")
+				return false
+			end
+			break
+		end
+		fireGuiButton(btn)
+		clicks += 1
+		setStatus(true, "Star: clicked Yes (" .. clicks .. ")")
+		task.wait(0.35)
+	end
+
+	if clicks > 0 then
+		setStatus(true, "Star quest accepted! (" .. clicks .. " click(s))")
+		return true
+	end
+	return false
+end
+
+--========================================================
+-- Shop trip (from v1.8)
+--========================================================
+local function doShopTrip(hrp, myId)
+	local shopPad = getShopPad()
+	if not shopPad then
+		setStatus(false, "ShopPad not found")
+		return false
+	end
+
+	setStatus(true, "Going to ShopPad...")
+	local moveRes = moveTo(hrp, getPivotPosition(shopPad) + SHOP_HOVER, myId)
+	if moveRes ~= "arrived" then
+		setStatus(false, moveRes == "stopped" and "Stopped" or "Character died")
+		return false
+	end
+
+	task.wait(0.3)
+	setStatus(true, "Opening shop...")
+	activatePromptOnObject(shopPad)
+
+	local shopGui = nil
+	local elapsed = 0
+	while elapsed < SHOP_OPEN_TIMEOUT do
+		if closed or runId ~= myId or not running then return false end
+		shopGui = getShopGui()
+		if shopGui and isGuiOpen(shopGui) then break end
+		task.wait(0.1)
+		elapsed += 0.1
+	end
+
+	if not shopGui or not isGuiOpen(shopGui) then
+		setStatus(false, "Shop GUI did not open")
+		return false
+	end
+
+	local totalClicks = 0
+	local noRedStreak = 0
+	local started = os.clock()
+	setStatus(true, "Buying red buttons...")
+
+	while os.clock() - started < SHOP_MAX_TIME and totalClicks < SHOP_MAX_CLICKS do
+		if closed or runId ~= myId or not running then
+			setStatus(false, "Stopped")
+			return false
+		end
+
+		shopGui = getShopGui()
+		if not shopGui or not isGuiOpen(shopGui) then
+			setStatus(true, "Reopening shop...")
+			activatePromptOnObject(shopPad)
+			local t = 0
+			while t < 1.5 do
+				if closed or runId ~= myId or not running then return false end
+				task.wait(0.1)
+				t += 0.1
+				shopGui = getShopGui()
+				if shopGui and isGuiOpen(shopGui) then break end
+			end
+			if not shopGui or not isGuiOpen(shopGui) then
+				setStatus(false, "Shop closed and wouldn't reopen")
+				return false
+			end
+		end
+
+		local reds = findRedBuyButtons(shopGui)
+		if #reds == 0 then
+			noRedStreak += 1
+			local all = findAllBuyButtons(shopGui)
+			setStatus(true, "All gray? (" .. noRedStreak .. "/" .. SHOP_NO_RED_CONFIRMATIONS .. ") - " .. #all .. " buttons")
+			if noRedStreak >= SHOP_NO_RED_CONFIRMATIONS then break end
+			task.wait(SHOP_BATCH_DELAY)
+		else
+			noRedStreak = 0
+			setStatus(true, "Buying " .. #reds .. " red button(s)...")
+			for _, item in ipairs(reds) do
+				if closed or runId ~= myId or not running then
+					setStatus(false, "Stopped")
+					return false
+				end
+				fireGuiButton(item.btn)
+				totalClicks += 1
+				task.wait(SHOP_BUY_DELAY)
+				if totalClicks >= SHOP_MAX_CLICKS then break end
+			end
+			task.wait(SHOP_BATCH_DELAY)
+		end
+	end
+
+	setStatus(true, "Shop done (" .. totalClicks .. " buys)")
+	closeShopGui()
+	task.wait(0.2)
+	return true
+end
+
+--========================================================
+-- Main loop
+--========================================================
+local function runLoop(myId)
+	if autoStarQuest and not starQuestDoneThisRun then
+		local character = player.Character
+		local hrp = character and character:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			local ok = doStarQuestTrip(hrp, myId)
+			if closed or runId ~= myId or not running then
+				setStatus(false, "Stopped")
+				setRunning(false)
+				return
+			end
+			if ok then
+				starQuestDoneThisRun = true
+				setStatus(true, "Star quest started! Resuming farm")
+			end
+		end
+	end
+
+	while running and runId == myId and not closed do
+		local character = player.Character
+		local hrp = character and character:FindFirstChild("HumanoidRootPart")
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not hrp or not humanoid or humanoid.Health <= 0 then
+			setStatus(false, "Character not ready")
+			break
+		end
+
+		local cane = nil
+		if collectedCount < maxCanes then
+			cane = getNextCane(hrp)
+		end
+
+		local needDeposit = collectedCount >= maxCanes or (not cane and collectedCount > 0)
+
+		if needDeposit then
+			local _, padName = resolveDepositTarget()
+			setStatus(true, "Going to " .. padName .. "...")
+
+			local lastName = padName
+			local getter = function()
+				local p, n = resolveDepositTarget()
+				if n ~= lastName then
+					lastName = n
+					setStatus(true, "Going to " .. n .. "...")
+				end
+				return p + DEPOSIT_HOVER
+			end
+
+			local result = moveTo(hrp, getter, myId)
+			if result ~= "arrived" then
+				setStatus(false, result == "stopped" and "Stopped" or "Character died")
+				break
+			end
+
+			setStatus(true, "Depositing at " .. lastName .. "...")
+			task.wait(DEPOSIT_WAIT)
+			if closed or runId ~= myId or not running then
+				setStatus(false, "Stopped")
+				break
+			end
+
+			collectedCount = 0
+			updateInfo()
+			setStatus(true, "Deposited! Going to next cane")
+
+			if autoShop then
+				local shopOk = doShopTrip(hrp, myId)
+				if closed or runId ~= myId or not running then
+					setStatus(false, "Stopped")
+					break
+				end
+				if shopOk then
+					setStatus(true, "Shop complete! Resuming farm")
+				end
+			end
+
+		elseif not cane then
+			setStatus(true, "No more reachable canes")
+			break
+
+		else
+			setStatus(true, "Moving to next cane...")
+			local result = moveTo(hrp, getPivotPosition(cane) + HOVER, myId)
+			if result ~= "arrived" then
+				setStatus(false, result == "stopped" and "Stopped" or "Character died")
+				break
+			end
+
+			collected[cane] = true
+			collectedCount += 1
+			updateInfo()
+			setStatus(true, "Collected cane!")
+			task.wait(0.2)
+		end
+	end
+
+	if runId == myId and not closed then
+		setRunning(false)
+	end
+end
+
+addConn(toggleButton.MouseButton1Click:Connect(function()
+	if closed then return end
+	if running then
+		runId += 1
+		setRunning(false)
+		stopTween()
+		setStatus(false, "Stopped")
+	else
+		runId += 1
+		starQuestDoneThisRun = false
+		setRunning(true)
+		setStatus(true, "Starting...")
+		task.spawn(runLoop, runId)
+	end
+end))
+
+local function closeGui()
+	if closed then return end
+	closed = true
+	running = false
+	runId += 1
+	stopTween()
+
+	local character = player.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if hrp then hrp.Anchored = false end
+
+	for _, conn in ipairs(connections) do
+		conn:Disconnect()
+	end
+	table.clear(connections)
+	screenGui:Destroy()
+end
+
+addConn(closeButton.MouseButton1Click:Connect(closeGui))
+
+addConn(player.CharacterAdded:Connect(function()
+	if closed then return end
+	runId += 1
+	stopTween()
+	table.clear(collected)
+	collectedCount = 0
+	starQuestDoneThisRun = false
+	setRunning(false)
+	updateInfo()
+	setStatus(true, "Press Start")
+	status.TextColor3 = Color3.new(1, 1, 1)
+end))
+
+updateInfo()
