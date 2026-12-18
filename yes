@@ -5,7 +5,7 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.10"
+local VERSION = "1.11"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
@@ -19,7 +19,11 @@ local REACHED_DISTANCE = 0.5
 local HOVER = Vector3.new(0, 3, 0)
 local DEPOSIT_HOVER = Vector3.new(0, 3, 0)
 local SHOP_HOVER = Vector3.new(0, 3, 0)
-local STAR_HOVER = Vector3.new(0, 3, 0)
+
+local STAR_FRONT_DISTANCE = 3      -- 3 studs in front of Star
+local DIALOGUE_TIMEOUT = 6
+local DIALOGUE_MAX_CLICKS = 8
+local PROMPT_RETRY_INTERVAL = 0.5
 
 local SHOP_OPEN_TIMEOUT = 3
 local SHOP_BUY_DELAY = 0.2
@@ -27,9 +31,6 @@ local SHOP_BATCH_DELAY = 0.3
 local SHOP_NO_RED_CONFIRMATIONS = 4
 local SHOP_MAX_TIME = 60
 local SHOP_MAX_CLICKS = 200
-
-local DIALOGUE_TIMEOUT = 4
-local DIALOGUE_MAX_CLICKS = 6
 
 local FALLBACK_DEPOSIT_POS = Vector3.new(-42, 0.35, 0)
 
@@ -108,7 +109,6 @@ end
 local function getStarNpc()
 	local map = getChristmasMap()
 
-	-- 1. Exact known path from Explorer
 	if map then
 		local cabin = map:FindFirstChild("StarCabin")
 		if cabin then
@@ -119,7 +119,6 @@ local function getStarNpc()
 		if direct then return direct end
 	end
 
-	-- 2. Search workspace for StarCabin -> Star
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj:IsA("Model") and string.lower(obj.Name) == "starcabin" then
 			local star = obj:FindFirstChild("Star")
@@ -127,7 +126,6 @@ local function getStarNpc()
 		end
 	end
 
-	-- 3. General fallback: any Star / StarNPC object that has StarPrompt or PromptPoint
 	local searchRoot = map or workspace
 	for _, obj in ipairs(searchRoot:GetDescendants()) do
 		if obj:IsA("Model") or obj:IsA("BasePart") then
@@ -150,22 +148,72 @@ local function getStarNpc()
 	return nil
 end
 
--- Gets the best position to walk to on Star (Label part if present)
-local function getStarPosition(star)
-	if not star then return Vector3.new() end
+-- Best reference part on Star for position/facing
+local function getStarReferencePart(star)
+	if not star then return nil end
+	if star:IsA("BasePart") then return star end
 	if star:IsA("Model") then
+		local hrp = star:FindFirstChild("HumanoidRootPart")
+		if hrp and hrp:IsA("BasePart") then return hrp end
+		if star.PrimaryPart then return star.PrimaryPart end
+		local head = star:FindFirstChild("Head")
+		if head and head:IsA("BasePart") then return head end
 		local label = star:FindFirstChild("Label")
-		if label and label:IsA("BasePart") then
-			return label.Position
+		if label and label:IsA("BasePart") then return label end
+		for _, d in ipairs(star:GetDescendants()) do
+			if d:IsA("BasePart") then return d end
 		end
-		if star.PrimaryPart then
-			return star.PrimaryPart.Position
-		end
-		return star:GetPivot().Position
-	elseif star:IsA("BasePart") then
-		return star.Position
 	end
-	return Vector3.new()
+	return nil
+end
+
+-- Find floor Y under a point using raycast (ignores player character and Star)
+local function raycastGroundY(point)
+	local character = player.Character
+	local star = getStarNpc()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = {}
+	if character then table.insert(ignore, character) end
+	if star then table.insert(ignore, star) end
+	params.FilterDescendantsInstances = ignore
+
+	local origin = Vector3.new(point.X, point.Y + 25, point.Z)
+	local result = workspace:Raycast(origin, Vector3.new(0, -80, 0), params)
+	if result then
+		return result.Position.Y
+	end
+	return nil
+end
+
+-- Returns a point 3 studs in front of Star at standing height
+local function getStarFrontPosition(star)
+	local ref = getStarReferencePart(star)
+	if not ref then
+		return getPivotPosition(star) + Vector3.new(0, 3, 0)
+	end
+
+	local cf = ref.CFrame
+	local look = cf.LookVector
+	-- Flatten look direction to horizontal
+	local flat = Vector3.new(look.X, 0, look.Z)
+	if flat.Magnitude < 0.01 then
+		flat = Vector3.new(0, 0, -1)
+	end
+	flat = flat.Unit
+
+	local base = cf.Position
+	local front = base + flat * STAR_FRONT_DISTANCE
+
+	local groundY = raycastGroundY(front)
+	local y
+	if groundY then
+		y = groundY + 3   -- HRP height above ground
+	else
+		y = base.Y
+	end
+
+	return Vector3.new(front.X, y, front.Z)
 end
 
 local function resolveDepositTarget()
@@ -318,7 +366,8 @@ local function findDialogueGui()
 			for _, d in ipairs(obj:GetDescendants()) do
 				if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
 					local t = string.lower(d.Text)
-					if string.find(t, "star", 1, true) and (string.find(t, "help", 1, true) or string.find(t, "hello", 1, true) or string.find(t, "quest", 1, true)) then
+					if string.find(t, "star", 1, true) and
+						(string.find(t, "help", 1, true) or string.find(t, "hello", 1, true) or string.find(t, "quest", 1, true)) then
 						hasStarText = true
 					end
 					if t == "yes" then
@@ -355,16 +404,19 @@ local function activatePromptOnObject(target)
 			prompt.Enabled = true
 		end)
 
+		-- Best: executor native function
 		if fireproximityprompt then
 			local ok = pcall(fireproximityprompt, prompt)
 			if ok then return true end
 		end
 
+		-- Standard prompt input hold
 		local hold = prompt.HoldDuration or 0
 		pcall(function() prompt:InputHoldBegin() end)
-		task.wait(math.max(hold, 0.1) + 0.08)
+		task.wait(math.max(hold, 0.1) + 0.1)
 		pcall(function() prompt:InputHoldEnd() end)
 
+		-- Signal fallback
 		if firesignal then
 			pcall(firesignal, prompt.PromptButtonHoldBegan)
 			task.wait(math.max(hold, 0.1))
@@ -393,7 +445,7 @@ local function activatePromptOnObject(target)
 end
 
 --========================================================
--- Shop color / text analysis (from v1.8)
+-- Shop color / text analysis
 --========================================================
 local function isRedColor(color)
 	return color.R > 0.5 and (color.R - color.G) > 0.15 and (color.R - color.B) > 0.15
@@ -974,43 +1026,58 @@ doStarQuestTrip = function(hrp, myId)
 		return false
 	end
 
-	setStatus(true, "Going to Star...")
-	local moveRes = moveTo(hrp, getStarPosition(star) + STAR_HOVER, myId)
+	setStatus(true, "Going 3 studs in front of Star...")
+	local targetPos = getStarFrontPosition(star)
+	local moveRes = moveTo(hrp, targetPos, myId)
 	if moveRes ~= "arrived" then
 		setStatus(false, moveRes == "stopped" and "Stopped" or "Character died")
 		return false
 	end
 
-	task.wait(0.3)
-	setStatus(true, "Talking to Star...")
-	activatePromptOnObject(star)
+	-- Turn to face Star so line of sight / prompt works
+	local ref = getStarReferencePart(star)
+	if ref and hrp.Parent then
+		local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
+		if (facePos - hrp.Position).Magnitude > 0.1 then
+			hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+		end
+	end
 
-	-- Wait for dialogue / Yes button; retry prompt once if needed
+	task.wait(0.4)
+
+	setStatus(true, "Opening Star's UI...")
+
+	-- Retry StarPrompt every 0.5s until dialogue or Yes button appears
 	local elapsed = 0
 	local dialogueSeen = false
-	local retried = false
+	local lastPromptTry = -999
+
 	while elapsed < DIALOGUE_TIMEOUT do
 		if closed or runId ~= myId or not running then return false end
-		local dlg = findDialogueGui()
-		if dlg then
+
+		if findDialogueGui() or findYesButtonInGui() then
 			dialogueSeen = true
 			break
 		end
-		local yesBtn = findYesButtonInGui()
-		if yesBtn then
-			dialogueSeen = true
-			break
-		end
-		if not retried and elapsed >= 1.5 then
-			retried = true
+
+		if os.clock() - lastPromptTry >= PROMPT_RETRY_INTERVAL then
+			lastPromptTry = os.clock()
+			-- Re-face Star each retry in case physics moved us
+			if ref and hrp.Parent then
+				local facePos = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
+				if (facePos - hrp.Position).Magnitude > 0.1 then
+					hrp.CFrame = CFrame.lookAt(hrp.Position, facePos)
+				end
+			end
 			activatePromptOnObject(star)
 		end
+
 		task.wait(0.1)
 		elapsed += 0.1
 	end
 
 	if not dialogueSeen then
-		setStatus(false, "Star dialogue not found")
+		setStatus(false, "Star UI did not open (prompt not triggered)")
 		return false
 	end
 
@@ -1029,7 +1096,12 @@ doStarQuestTrip = function(hrp, myId)
 		fireGuiButton(btn)
 		clicks += 1
 		setStatus(true, "Star: clicked Yes (" .. clicks .. ")")
-		task.wait(0.35)
+		task.wait(0.4)
+
+		-- If dialogue closed after clicking Yes, we're done
+		if not findDialogueGui() and not findYesButtonInGui() then
+			break
+		end
 	end
 
 	if clicks > 0 then
@@ -1040,7 +1112,7 @@ doStarQuestTrip = function(hrp, myId)
 end
 
 --========================================================
--- Shop trip (from v1.8)
+-- Shop trip
 --========================================================
 local function doShopTrip(hrp, myId)
 	local shopPad = getShopPad()
