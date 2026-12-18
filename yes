@@ -1,4 +1,4 @@
-print("CaneRush v1.26 loaded")
+print("CaneRush v1.27 loaded")
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
@@ -7,7 +7,7 @@ local VIM = game:GetService("VirtualInputManager")
 local PPS = game:GetService("ProximityPromptService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.26"
+local VERSION = "1.27"
 local MIN_SPEED, MAX_SPEED, DEFAULT_SPEED = 16, 50, 35
 local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local STEP_DISTANCE, STEP_PAUSE, MAX_UP, GROUND_TIMEOUT = 10, 0.1, 25, 3
@@ -515,24 +515,37 @@ local function pressE()
     end
 end
 
-local function invokeConns(sig, ...)
-    local args = table.pack(...)
+local function invokeConnsSingle(sig, arg1)
     local gc = getGF("getconnections")
     if not gc then return end
     local ok, conns = pcall(gc, sig)
     if not ok or type(conns) ~= "table" then return end
     for _, c in ipairs(conns) do
         if type(c) == "function" then
-            pcall(c, table.unpack(args, 1, args.n))
+            pcall(c, arg1)
         elseif type(c) == "table" then
             local fn = c.Function or c.func or c.callback
-            if type(fn) == "function" then
-                pcall(fn, table.unpack(args, 1, args.n))
-            end
+            if type(fn) == "function" then pcall(fn, arg1) end
             if type(c.Fire) == "function" then
-                pcall(function()
-                    c:Fire(table.unpack(args, 1, args.n))
-                end)
+                pcall(function() c:Fire(arg1) end)
+            end
+        end
+    end
+end
+
+local function invokeConnsDouble(sig, arg1, arg2)
+    local gc = getGF("getconnections")
+    if not gc then return end
+    local ok, conns = pcall(gc, sig)
+    if not ok or type(conns) ~= "table" then return end
+    for _, c in ipairs(conns) do
+        if type(c) == "function" then
+            pcall(c, arg1, arg2)
+        elseif type(c) == "table" then
+            local fn = c.Function or c.func or c.callback
+            if type(fn) == "function" then pcall(fn, arg1, arg2) end
+            if type(c.Fire) == "function" then
+                pcall(function() c:Fire(arg1, arg2) end)
             end
         end
     end
@@ -559,8 +572,8 @@ local function triggerPrompt(target, promptOverride)
         end)
         local fp = getGF("fireproximityprompt")
         if fp then pcall(fp, prompt) end
-        if prompt.Triggered then pcall(invokeConns, prompt.Triggered, player) end
-        if PPS and PPS.PromptTriggered then pcall(invokeConns, PPS.PromptTriggered, prompt, player) end
+        if prompt.Triggered then pcall(invokeConnsSingle, prompt.Triggered, player) end
+        if PPS and PPS.PromptTriggered then pcall(invokeConnsDouble, PPS.PromptTriggered, prompt, player) end
         local fs = getGF("firesignal")
         if fs then
             if prompt.Triggered then
