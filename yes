@@ -1,4 +1,4 @@
-print("CaneRush v1.36 loaded")
+print("CaneRush v1.38 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.36"
+local VERSION = "1.38"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -20,8 +20,12 @@ local DEPOSIT_RESET_DISTANCE = 120
 
 local PATH_RECOMPUTE_INTERVAL = 5.0
 local STUCK_MOVE_THRESHOLD = 0.5
-local STUCK_TIME_LIMIT = 2.2
+local STUCK_TIME_LIMIT = 0.9
+local STUCK_MAX_ACTIONS = 5
+local STUCK_ACTION_DELAY = 0.55
 local SPAWN_STUCK_TIME_LIMIT = 6.0
+local OBSTACLE_LOOKAHEAD = 4.5
+local JUMP_COOLDOWN = 0.45
 
 local DIALOGUE_TIMEOUT = 8
 local DIALOGUE_MAX_CLICKS = 8
@@ -82,8 +86,7 @@ local function getGF(name)
     return nil
 end
 
--- Webhook
-local webhookCooldowns = {}
+-- Webhook (Stuck / Fixed / Errors / Quest events only)
 local function sendWebhook(title, desc, color)
     if not WEBHOOK_URL or WEBHOOK_URL == "" then return end
     local ok, body = pcall(function()
@@ -126,12 +129,17 @@ local function sendWebhook(title, desc, color)
     end)
 end
 
-local function sendWebhookThrottled(key, title, desc, color, cooldown)
-    cooldown = cooldown or 3
-    local now = os.clock()
-    if webhookCooldowns[key] and (now - webhookCooldowns[key]) < cooldown then return end
-    webhookCooldowns[key] = now
-    sendWebhook(title, desc, color)
+local isStuckNotified = false
+local function notifyStuck(reason)
+    if isStuckNotified then return end
+    isStuckNotified = true
+    sendWebhook("⚠️ Stuck", "Reason: " .. tostring(reason), 15105570)
+end
+
+local function notifyFixed()
+    if not isStuckNotified then return end
+    isStuckNotified = false
+    sendWebhook("✅ Fixed", "Character is unstuck and moving again.", 3066993)
 end
 
 local lastErrorClock = 0
@@ -153,7 +161,6 @@ local function isInOurGui(obj)
     return obj == screenGui or obj:IsDescendantOf(screenGui)
 end
 
--- Restored visibility helpers (were missing in v1.35 → caused line 442 nil call)
 local function isOnScreen(obj)
     if not obj then return false end
     local ok, pos, size = pcall(function()
@@ -187,7 +194,6 @@ local function isGuiTrulyVisible(obj)
     return isOnScreen(obj)
 end
 
--- Path visualization
 local function clearPathViz()
     if pathVizFolder then
         pcall(function() pathVizFolder:Destroy() end)
@@ -763,7 +769,6 @@ local function getAliveHRP()
 end
 
 local function resetCharacterForRecovery(hrp, reason)
-    sendWebhookThrottled("char_reset", "♻️ Resetting Character", "Stuck and unable to path to spawn. Reason: " .. tostring(reason), 15158332, 8)
     if setStatus then setStatus(false, "Stuck! Resetting character...") end
     local char = player.Character
     if char then
@@ -778,6 +783,34 @@ local function resetCharacterForRecovery(hrp, reason)
     return false
 end
 
+-- Obstacle detection ahead (walls/ledges, ignores flat floor/ramps)
+local function detectObstacleAhead(pos, dir, excludeList)
+    if not dir or dir.Magnitude < 0.05 then return nil end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local excl = {}
+    for _, e in ipairs(excludeList or {}) do
+        if e then table.insert(excl, e) end
+    end
+    params.FilterDescendantsInstances = excl
+    local origins = {
+        pos + Vector3.new(0, 1.0, 0),
+        pos + Vector3.new(0, 2.6, 0),
+        pos + Vector3.new(0, 4.0, 0),
+    }
+    for _, origin in ipairs(origins) do
+        local res = workspace:Raycast(origin, dir * OBSTACLE_LOOKAHEAD, params)
+        if res then
+            -- If hit is nearly flat floor/ramp, ignore
+            if math.abs(res.Normal.Y) < 0.85 then
+                return res
+            end
+        end
+    end
+    return nil
+end
+
+-- Pathfinding with obstacle jumps, "stuck on nothing" handling, and spawn recovery
 local function walkTo(hrp, targetOrGetter, id, isStar)
     local activeHrp, activeHum = getAliveHRP()
     if not activeHrp then
@@ -793,6 +826,37 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
     local recoveryMode = false
     local recoveryStart = 0
     local spawnFailCount = 0
+    local stuckActions = 0
+    local lastJumpTime = 0
+    local lastActionTime = 0
+    local lastObstacleJumpPos = Vector3.new(0/0, 0/0, 0/0)
+
+    local function getMoveDir(fromPos, toPos)
+        local d = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
+        if d.Magnitude < 0.1 then return Vector3.new(0, 0, -1) end
+        return d.Unit
+    end
+
+    local function tryJump(tag)
+        if not activeHum or not activeHum.Parent then return end
+        local now = os.clock()
+        if now - lastJumpTime < JUMP_COOLDOWN then return end
+        lastJumpTime = now
+        pcall(function() activeHum.Jump = true end)
+        pcall(function()
+            if activeHum.ChangeState then
+                activeHum:ChangeState(Enum.HumanoidStateType.Jumping)
+            end
+        end)
+    end
+
+    local function doSidestep(dir, multi)
+        if not activeHum or not activeHum.Parent then return end
+        local side = Vector3.new(-dir.Z, 0, dir.X)
+        if multi % 2 == 0 then side = -side end
+        local sidePos = activeHrp.Position + side * (3.0)
+        pcall(function() activeHum:MoveTo(sidePos) end)
+    end
 
     while true do
         if closed or not loopActive(isStar, id) then
@@ -803,7 +867,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
 
         if not activeHrp or not activeHrp.Parent or not activeHum or not activeHum.Parent or activeHum.Health <= 0 then
             clearPathViz()
-            if setStatus then setStatus(true, "Respawned - continuing farm...") end
+            if setStatus then setStatus(true, "Respawned - continuing...") end
             local respawned = false
             while not closed and loopActive(isStar, id) do
                 task.wait(0.2)
@@ -814,14 +878,13 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                     break
                 end
             end
-            if not respawned then
-                return "stopped"
-            end
+            if not respawned then return "stopped" end
             currentWps = nil
             lastPathTime = 0
             lastTargetPos = nil
             recoveryMode = false
             spawnFailCount = 0
+            stuckActions = 0
             stuckTime = os.clock()
             lastPos = activeHrp.Position
             continue
@@ -841,6 +904,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             lastPathTime = 0
             recoveryMode = false
             spawnFailCount = 0
+            stuckActions = 0
             clearPathViz()
         end
 
@@ -848,6 +912,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         if not recoveryMode and flatDist <= REACHED_DISTANCE then
             clearPathViz()
             stopHumanoid(activeHrp)
+            notifyFixed()
             return "arrived"
         end
 
@@ -859,18 +924,19 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                 spawnFailCount = 0
                 currentWps = nil
                 lastPathTime = 0
-                sendWebhookThrottled("spawn_reached", "✅ Reached Spawn", "Reached spawn, retrying path to target.", 3066993, 8)
             end
         end
 
+        -- Recompute path every 5s or when missing
         if (not currentWps) or (os.clock() - lastPathTime >= PATH_RECOMPUTE_INTERVAL) then
             lastPathTime = os.clock()
             local goal = recoveryMode and getSpawnPosition() or targetPos
             local path = PathfindingService:CreatePath({
-                AgentRadius = 2,
-                AgentHeight = 5,
+                AgentRadius = 1.5,
+                AgentHeight = 4.5,
                 AgentCanJump = true,
-                WaypointSpacing = 8,
+                AgentCanClimb = true,
+                WaypointSpacing = 5,
             })
             local ok = pcall(function()
                 path:ComputeAsync(activeHrp.Position, goal)
@@ -879,7 +945,11 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                 currentWps = path:GetWaypoints()
                 wpIndex = 2
                 drawPathViz(currentWps, goal, recoveryMode)
-                if recoveryMode then spawnFailCount = 0 end
+                if recoveryMode then
+                    spawnFailCount = 0
+                else
+                    notifyFixed()
+                end
             else
                 currentWps = nil
                 clearPathViz()
@@ -888,7 +958,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                     recoveryStart = os.clock()
                     spawnFailCount = spawnFailCount + 1
                     if setStatus then setStatus(false, "No path! Going to spawn...") end
-                    sendWebhookThrottled("path_fail_spawn", "⚠️ Path Failed", "No path to target, trying to walk to Spawn.", 15105570, 6)
+                    notifyStuck("No path to target")
                 else
                     spawnFailCount = spawnFailCount + 1
                     if spawnFailCount >= 2 or (os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT) then
@@ -899,11 +969,28 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             end
         end
 
+        -- Current goal for movement/obstacle detection
+        local curGoalPos = targetPos
+        if recoveryMode then curGoalPos = getSpawnPosition() end
+        if currentWps and currentWps[wpIndex] then
+            curGoalPos = currentWps[wpIndex].Position
+        end
+
+        local moveDir = getMoveDir(activeHrp.Position, curGoalPos)
+
+        -- Proactive obstacle jump: if a wall/step is ahead, jump
+        if activeHum.FloorMaterial ~= Enum.Material.Air then
+            local obstacle = detectObstacleAhead(activeHrp.Position, moveDir, { player.Character, pathVizFolder })
+            if obstacle then
+                tryJump("obstacle")
+            end
+        end
+
         if currentWps and currentWps[wpIndex] then
             local wp = currentWps[wpIndex]
             local wpos = wp.Position
             if wp.Action == Enum.PathWaypointAction.Jump then
-                pcall(function() activeHum.Jump = true end)
+                tryJump("waypoint")
             end
             activeHum:MoveTo(wpos)
             local d = (activeHrp.Position - wpos).Magnitude
@@ -915,28 +1002,62 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             activeHum:MoveTo(targetPos)
         end
 
-        if (activeHrp.Position - lastPos).Magnitude < STUCK_MOVE_THRESHOLD then
-            if os.clock() - stuckTime > STUCK_TIME_LIMIT then
-                pcall(function() activeHum.Jump = true end)
-                stuckTime = os.clock()
-                currentWps = nil
-                lastPathTime = 0
+        -- Stuck detection + handling
+        local movedDist = (activeHrp.Position - lastPos).Magnitude
+        if movedDist > STUCK_MOVE_THRESHOLD then
+            lastPos = activeHrp.Position
+            stuckTime = os.clock()
+            stuckActions = 0
+        else
+            local stuckFor = os.clock() - stuckTime
+            if stuckFor > STUCK_TIME_LIMIT then
+                local now = os.clock()
                 if not recoveryMode then
-                    recoveryMode = true
-                    recoveryStart = os.clock()
-                    spawnFailCount = 0
-                    if setStatus then setStatus(false, "Can't move! Going to spawn...") end
-                    sendWebhookThrottled("stuck_spawn", "⚠️ Stuck", "Character can't move, trying to go to Spawn.", 15105570, 6)
+                    if now - lastActionTime > STUCK_ACTION_DELAY then
+                        lastActionTime = now
+                        stuckActions = stuckActions + 1
+
+                        local obstacle = detectObstacleAhead(activeHrp.Position, moveDir, { player.Character, pathVizFolder })
+                        if obstacle then
+                            -- Blocked by wall/step: jump + sidestep
+                            tryJump("stuck_obstacle")
+                            if stuckActions >= 2 then
+                                doSidestep(moveDir, stuckActions)
+                            end
+                        else
+                            -- Stuck on nothing: force re-path + sidestep + jump
+                            currentWps = nil
+                            lastPathTime = 0
+                            tryJump("stuck_nothing")
+                            if stuckActions >= 2 then
+                                doSidestep(moveDir, stuckActions)
+                            end
+                        end
+
+                        if stuckActions >= STUCK_MAX_ACTIONS then
+                            recoveryMode = true
+                            recoveryStart = os.clock()
+                            spawnFailCount = 0
+                            if setStatus then setStatus(false, "Stuck! Trying to go to spawn...") end
+                            notifyStuck(obstacle and "Blocked by obstacle" or "Stuck on nothing")
+                        end
+                        stuckTime = os.clock() - 0.25
+                    end
                 else
-                    if os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT then
-                        resetCharacterForRecovery(activeHrp, "Stuck while going to spawn")
-                        task.wait(1.0)
+                    -- In recovery mode: same attempt behavior, reset if can't reach spawn
+                    if now - lastActionTime > STUCK_ACTION_DELAY then
+                        lastActionTime = now
+                        tryJump("recovery_stuck")
+                        currentWps = nil
+                        lastPathTime = 0
+                        if os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT then
+                            resetCharacterForRecovery(activeHrp, "Stuck while going to spawn")
+                            task.wait(1.0)
+                        end
+                        stuckTime = os.clock() - 0.25
                     end
                 end
             end
-        else
-            lastPos = activeHrp.Position
-            stuckTime = os.clock()
         end
 
         task.wait(0.08)
@@ -1176,7 +1297,7 @@ local function findDialogueGui()
     return nil
 end
 
--- GUI (no speed slider)
+-- GUI
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
@@ -1525,7 +1646,6 @@ local function doStarTrip(hrp, id)
             return "completed"
         end
         setStatus(false, "Star UI did not open")
-        sendWebhookThrottled("star_ui_fail", "⚠️ Star UI Failed", "Could not open Star dialogue while walking to Star.", 15105570, 6)
         return "failed"
     end
 
@@ -1564,7 +1684,6 @@ end
 
 local function collectStarLights(hrp, id)
     local started = os.clock()
-    local lastMilestone = 0
     while starRunning and starRunId == id and not closed do
         local cH, mH = getStarHudCount()
         if not cH or not mH or mH <= 0 then break end
@@ -1607,11 +1726,6 @@ local function collectStarLights(hrp, id)
                 collectedLights[best] = true
                 table.clear(lightAttempts)
                 setStatus(true, "Light collected! (" .. cNow .. "/" .. (mNow or mH) .. ") - next one...")
-                local milestone = math.floor(cNow / 25) * 25
-                if milestone > lastMilestone and milestone >= 25 then
-                    lastMilestone = milestone
-                    sendWebhook("🔦 Star Lights Progress", "Collected " .. cNow .. " / " .. (mNow or mH) .. " lights", 3447003)
-                end
                 break
             end
             task.wait(0.08)
@@ -1748,7 +1862,7 @@ local function doShopTrip(hrp, id)
         el = el + 0.1
     end
     if not isOpenGui(g) then
-        sendWebhookThrottled("shop_fail_open", "⚠️ Shop Failed", "Shop GUI did not open.", 15105570, 8)
+        logError("Auto Shop", "Shop GUI did not open")
         return false
     end
     local clicks = 0
@@ -1770,17 +1884,11 @@ local function doShopTrip(hrp, id)
                 task.wait(SHOP_BATCH_DELAY)
             else
                 noRed = 0
-                local boughtNames = {}
                 for _, it in ipairs(reds) do
                     if clicks >= SHOP_MAX_CLICKS then break end
                     fireButton(it.btn)
-                    table.insert(boughtNames, tostring(it.txt))
                     clicks = clicks + 1
                     task.wait(SHOP_BUY_DELAY)
-                end
-                if #boughtNames > 0 then
-                    setStatus(true, "Bought: " .. table.concat(boughtNames, ", "))
-                    sendWebhook("🛒 Shop Purchase", "Bought: " .. table.concat(boughtNames, ", "), 3066993)
                 end
                 task.wait(SHOP_BATCH_DELAY)
             end
@@ -1860,8 +1968,6 @@ local function starLoop(id)
                     lightsNew = true
                     break
                 end
-            else
-                sendWebhookThrottled("star_fail_" .. tostring(attempt), "⚠️ Star UI Failed", "Attempt " .. attempt .. " failed to open Star UI", 15105570, 5)
             end
             task.wait(STAR_ATTEMPT_PAUSE)
         end
@@ -1905,7 +2011,7 @@ local function starLoop(id)
         end
 
         setStatus(false, "Star interaction failed (" .. tostring(lastRes) .. ")")
-        sendWebhookThrottled("star_final_fail", "⚠️ Star Quest Stopped", "Could not open/complete Star interaction. Last result: " .. tostring(lastRes), 15158332, 10)
+        logError("Star Quest", "Could not open/complete Star interaction. Last result: " .. tostring(lastRes))
         break
     end
     if starRunId == id and not closed then setStarRunning(false) end
@@ -1944,7 +2050,6 @@ local function runLoop(id)
 
         if isFull and depPos and distToDep > DEPOSIT_RESET_DISTANCE then
             setStatus(true, "Full & far from " .. depName .. " - resetting path...")
-            sendWebhookThrottled("deposit_far_reset", "🔄 Reset to Deposit", "Backpack full (" .. tostring(bpCur) .. "/" .. tostring(bpMax) .. ") and " .. math.floor(distToDep) .. " studs from " .. tostring(depName) .. ". Resetting path.", 3447003, 10)
             resetFarmState()
         end
 
@@ -1988,7 +2093,6 @@ local function runLoop(id)
             collectedCount = 0
             table.clear(collected)
             updateInfo()
-            sendWebhook("📦 Deposited", "Deposited canes at " .. tostring(depName), 3447003)
             if autoShop then
                 doShopTrip(hrp, id)
                 if closed or runId ~= id or not running then break end
@@ -2113,4 +2217,3 @@ addConn(player.CharacterAdded:Connect(function()
 end))
 
 pcall(updateInfo)
-sendWebhook("✅ Script Loaded", "CaneRush v" .. VERSION .. " loaded for player **" .. player.Name .. "**", 3066993)
