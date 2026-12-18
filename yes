@@ -1,4 +1,4 @@
-print("CaneRush v1.39 loaded")
+print("CaneRush v1.40 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.39"
+local VERSION = "1.40"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -24,8 +24,8 @@ local STUCK_TIME_LIMIT = 0.9
 local STUCK_MAX_ACTIONS = 5
 local STUCK_ACTION_DELAY = 0.55
 local SPAWN_STUCK_TIME_LIMIT = 6.0
-local OBSTACLE_LOOKAHEAD = 4.5
-local OBSTACLE_STEER_TIME = 0.55
+local OBSTACLE_LOOKAHEAD = 5.5
+local OBSTACLE_STEER_TIME = 0.6
 local JUMP_COOLDOWN = 0.45
 local OBSTACLE_CACHE_TIME = 8.0
 
@@ -45,6 +45,7 @@ local SHOP_MAX_CLICKS = 200
 
 local FALLBACK_DEPOSIT_POS = Vector3.new(-42, 0.35, 0)
 local QUEST_FILE = "CaneRush_StarQuestCompleted.txt"
+local LIZZY_FILE = "CaneRush_LizzyCompleted.txt"
 
 local padOptions = { "santa", "north" }
 local padLabels = { santa = "Santa Pad", north = "North Pole" }
@@ -72,6 +73,7 @@ local setStatus, setRunning, setStarRunning, updateInfo
 
 local obstacleParts = {}
 local obstacleCacheTime = 0
+local lizzyCheckedThisRun = false
 
 local function addConn(c)
     table.insert(connections, c)
@@ -272,13 +274,14 @@ local function drawPathViz(waypoints, targetPos, isRecovery)
     end
 end
 
-local function readCompleted()
+-- Generic completion files
+local function readCompletedFile(file)
     local isf = getGF("isfile")
     local rf = getGF("readfile")
     if not isf or not rf then return {} end
-    local ok, exists = pcall(isf, QUEST_FILE)
+    local ok, exists = pcall(isf, file)
     if not ok or not exists then return {} end
-    local ok2, content = pcall(rf, QUEST_FILE)
+    local ok2, content = pcall(rf, file)
     if not ok2 or type(content) ~= "string" then return {} end
     local set = {}
     for line in content:gmatch("[^\r\n]+") do
@@ -288,15 +291,15 @@ local function readCompleted()
     return set
 end
 
-local function isMarkedComplete()
-    return readCompleted()[player.Name] == true
+local function isMarkedCompleteFile(file)
+    return readCompletedFile(file)[player.Name] == true
 end
 
-local function markComplete()
+local function markCompleteFile(file, successMsg)
     local wf = getGF("writefile")
     local af = getGF("appendfile")
     if not wf and not af then return false end
-    local set = readCompleted()
+    local set = readCompletedFile(file)
     if set[player.Name] then return true end
     set[player.Name] = true
     local lines = {}
@@ -304,13 +307,29 @@ local function markComplete()
     table.sort(lines)
     local content = table.concat(lines, "\n")
     local ok = false
-    if wf then ok = pcall(wf, QUEST_FILE, content) end
-    if not ok and af then ok = pcall(af, QUEST_FILE, "\n" .. player.Name) end
+    if wf then ok = pcall(wf, file, content) end
+    if not ok and af then ok = pcall(af, file, "\n" .. player.Name) end
     if setStatus then
-        if ok then setStatus(true, "Completed! Saved " .. player.Name)
+        if ok then setStatus(true, successMsg or ("Completed! Saved " .. player.Name))
         else setStatus(false, "Failed to save file") end
     end
     return ok
+end
+
+local function isMarkedComplete()
+    return isMarkedCompleteFile(QUEST_FILE)
+end
+
+local function markComplete()
+    return markCompleteFile(QUEST_FILE, "Completed! Saved " .. player.Name)
+end
+
+local function isLizzyMarkedComplete()
+    return isMarkedCompleteFile(LIZZY_FILE)
+end
+
+local function markLizzyComplete()
+    return markCompleteFile(LIZZY_FILE, "Lizzy reward claimed! Saved " .. player.Name)
 end
 
 local function getPivotPos(o)
@@ -324,18 +343,26 @@ local function getMap()
     return workspace:FindFirstChild("ChristmasMap")
 end
 
--- ========== TREE & COTTAGE OBSTACLES ==========
+-- ========== OBSTACLES: Forest, Cottages, Giant Tree ==========
 local function refreshObstacleCache(force)
     local now = os.clock()
     if not force and now - obstacleCacheTime < OBSTACLE_CACHE_TIME and #obstacleParts > 0 then return end
     obstacleCacheTime = now
     local parts = {}
+    local seen = {}
+    local function addPart(p)
+        if p and p:IsA("BasePart") and not seen[p] then
+            seen[p] = true
+            table.insert(parts, p)
+        end
+    end
+
     local map = getMap()
     if map then
         local forest = map:FindFirstChild("Forest")
         if forest then
             for _, p in ipairs(forest:GetDescendants()) do
-                if p:IsA("BasePart") then table.insert(parts, p) end
+                addPart(p)
             end
         end
         for _, ch in ipairs(map:GetChildren()) do
@@ -343,7 +370,25 @@ local function refreshObstacleCache(force)
                 local nm = string.lower(ch.Name)
                 if string.match(nm, "^cottage%d*$") then
                     for _, p in ipairs(ch:GetDescendants()) do
-                        if p:IsA("BasePart") then table.insert(parts, p) end
+                        addPart(p)
+                    end
+                end
+            elseif ch:IsA("BasePart") then
+                local nm = string.lower(ch.Name)
+                if string.match(nm, "^cottage%d*$") then addPart(ch) end
+            end
+        end
+        -- Giant Tree (anywhere under ChristmasMap, name contains giant + tree)
+        for _, o in ipairs(map:GetDescendants()) do
+            if o:IsA("Model") or o:IsA("BasePart") then
+                local nm = string.lower(o.Name)
+                if string.find(nm, "giant", 1, true) and string.find(nm, "tree", 1, true) then
+                    if o:IsA("BasePart") then
+                        addPart(o)
+                    else
+                        for _, p in ipairs(o:GetDescendants()) do
+                            addPart(p)
+                        end
                     end
                 end
             end
@@ -360,8 +405,10 @@ local function isTreeOrHouseInst(inst)
     if forest and (inst == forest or inst:IsDescendantOf(forest)) then return true end
     local cur = inst
     local d = 0
-    while cur and cur ~= map and d < 4 do
-        if cur:IsA("Model") and string.match(string.lower(cur.Name), "^cottage%d*$") then return true end
+    while cur and cur ~= map and d < 6 do
+        local nm = string.lower(cur.Name)
+        if cur:IsA("Model") and string.match(nm, "^cottage%d*$") then return true end
+        if string.find(nm, "giant", 1, true) and string.find(nm, "tree", 1, true) then return true end
         cur = cur.Parent
         d = d + 1
     end
@@ -394,7 +441,7 @@ local function findSafeTarget(targetPos, hrpPos)
     local base = Vector3.new(hrpPos.X - targetPos.X, 0, hrpPos.Z - targetPos.Z)
     if base.Magnitude < 0.2 then base = Vector3.new(1, 0, 0) end
     base = base.Unit
-    for radius = 2.5, 18, 1.5 do
+    for radius = 2.5, 22, 1.5 do
         for ai = 0, 7 do
             local ang = ai * (math.pi / 4)
             local rot = CFrame.Angles(0, ang, 0):VectorToWorldSpace(base)
@@ -442,6 +489,23 @@ local function getStarNpc()
     end
     local wc = workspace:FindFirstChild("StarCabin")
     if wc and wc:FindFirstChild("Star") then return wc.Star end
+    return nil
+end
+
+local function getLizzyNpc()
+    local map = getMap()
+    if map then
+        for _, o in ipairs(map:GetDescendants()) do
+            if (o:IsA("Model") or o:IsA("BasePart")) and string.lower(o.Name) == "lizzy" then
+                return o
+            end
+        end
+    end
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if (o:IsA("Model") or o:IsA("BasePart")) and string.lower(o.Name) == "lizzy" then
+            return o
+        end
+    end
     return nil
 end
 
@@ -796,7 +860,8 @@ local function getPickups()
         if hasLight(o) then return end
         local n = string.lower(o.Name)
         if string.find(n, "starcabin", 1, true) or n == "star" or string.find(n, "pad", 1, true) or string.find(n, "shop", 1, true)
-            or string.find(n, "santa", 1, true) or string.find(n, "northpole", 1, true) or string.find(n, "deposit", 1, true) then
+            or string.find(n, "santa", 1, true) or string.find(n, "northpole", 1, true) or string.find(n, "deposit", 1, true)
+            or n == "lizzy" then
             return
         end
         seen[o] = true
@@ -881,7 +946,7 @@ local function raycastWorkspace(origin, dir, dist, excludeList)
     return workspace:Raycast(origin, dir * dist, params)
 end
 
--- Pathfinding with Pine/Cottage obstacle avoidance
+-- Pathfinding with Pine / Cottage / Giant Tree avoidance
 local function walkTo(hrp, targetOrGetter, id, isStar)
     local activeHrp, activeHum = getAliveHRP()
     if not activeHrp then
@@ -929,8 +994,8 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         local right = -left
         local excl = { player.Character, pathVizFolder }
         local from = activeHrp.Position + Vector3.new(0, 0.8, 0)
-        local leftHit = raycastWorkspace(from, left, 7, excl)
-        local rightHit = raycastWorkspace(from, right, 7, excl)
+        local leftHit = raycastWorkspace(from, left, 8, excl)
+        local rightHit = raycastWorkspace(from, right, 8, excl)
         local sideDir = dir
         if not sideDir then
             if leftHit and not rightHit then
@@ -938,12 +1003,12 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             elseif rightHit and not leftHit then
                 sideDir = left
             else
-                local ldist = leftHit and (leftHit.Position - from).Magnitude or 7
-                local rdist = rightHit and (rightHit.Position - from).Magnitude or 7
+                local ldist = leftHit and (leftHit.Position - from).Magnitude or 8
+                local rdist = rightHit and (rightHit.Position - from).Magnitude or 8
                 sideDir = (ldist >= rdist) and left or right
             end
         end
-        local p = activeHrp.Position + sideDir * 6 + moveDir * 1.5
+        local p = activeHrp.Position + sideDir * 7 + moveDir * 1.5
         steerTarget = Vector3.new(p.X, activeHrp.Position.Y, p.Z)
         steerUntil = os.clock() + OBSTACLE_STEER_TIME
         currentWps = nil
@@ -993,7 +1058,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             return "stopped"
         end
 
-        -- Recompute safe target when target changes
         if not lastRawTargetPos or (Vector3.new(rawTargetPos.X, 0, rawTargetPos.Z) - Vector3.new(lastRawTargetPos.X, 0, lastRawTargetPos.Z)).Magnitude > 2 then
             lastRawTargetPos = rawTargetPos
             effectiveTargetPos = findSafeTarget(rawTargetPos, activeHrp.Position)
@@ -1030,7 +1094,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             end
         end
 
-        -- Recompute path every 5s or when missing
         if (not currentWps) or (os.clock() - lastPathTime >= PATH_RECOMPUTE_INTERVAL) then
             lastPathTime = os.clock()
             local goal = recoveryMode and getSpawnPosition() or targetPos
@@ -1079,7 +1142,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         end
         local moveDir = getMoveDir(activeHrp.Position, curGoalPos)
 
-        -- Steering active?
         if steerTarget and os.clock() < steerUntil then
             activeHum:MoveTo(steerTarget)
             if (activeHrp.Position - steerTarget).Magnitude < 2.2 then
@@ -1092,14 +1154,17 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                 lastPathTime = 0
             end
 
-            -- Proactive obstacle check ahead
             local excl = { player.Character, pathVizFolder }
             local hit = nil
             local origin1 = activeHrp.Position + Vector3.new(0, 0.6, 0)
             local origin2 = activeHrp.Position + Vector3.new(0, 1.8, 0)
+            local origin3 = activeHrp.Position + Vector3.new(0, 3.2, 0)
             hit = raycastWorkspace(origin1, moveDir, OBSTACLE_LOOKAHEAD, excl)
             if not hit or math.abs(hit.Normal.Y) >= 0.85 then
                 hit = raycastWorkspace(origin2, moveDir, OBSTACLE_LOOKAHEAD, excl)
+            end
+            if not hit or math.abs(hit.Normal.Y) >= 0.85 then
+                hit = raycastWorkspace(origin3, moveDir, OBSTACLE_LOOKAHEAD, excl)
             end
             if hit and math.abs(hit.Normal.Y) < 0.85 then
                 if isTreeOrHouseInst(hit.Instance) then
@@ -1131,7 +1196,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             end
         end
 
-        -- Stuck detection
         local movedDist = (activeHrp.Position - lastPos).Magnitude
         if movedDist > STUCK_MOVE_THRESHOLD then
             lastPos = activeHrp.Position
@@ -1424,6 +1488,33 @@ local function findDialogueGui()
     return nil
 end
 
+local function findAnyDialogueGui()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    for _, o in ipairs(pg:GetDescendants()) do
+        if o:IsA("GuiObject") and o.Visible and not isInOurGui(o) then
+            local hasText = false
+            local hasBtn = false
+            for _, d in ipairs(o:GetDescendants()) do
+                if not isInOurGui(d) then
+                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text and #tostring(d.Text) > 3 then
+                        hasText = true
+                    end
+                    if d:IsA("GuiButton") and d.Visible then
+                        local txt = getBtnText(d)
+                        local tr = txt:match("^%s*(.-)%s*$") or ""
+                        if not isNeg(txt) and (tr == "yes" or tr == "accept" or tr == "ok" or tr == "okay" or tr == "claim" or tr == "sure" or tr == "next" or tr == "continue") then
+                            hasBtn = true
+                        end
+                    end
+                end
+            end
+            if hasText and hasBtn then return o end
+        end
+    end
+    return nil
+end
+
 -- GUI
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
@@ -1679,6 +1770,105 @@ addConn(UIS.InputEnded:Connect(function(i)
         dragFrame = false
     end
 end))
+
+-- LIZZY NPC TRIP
+local function doLizzyTrip(hrp, id)
+    if isLizzyMarkedComplete() then
+        return "already"
+    end
+    local lizzy = getLizzyNpc()
+    if not lizzy then
+        logError("Lizzy", "Lizzy NPC not found")
+        return "failed"
+    end
+    local ref = getStarBody(lizzy)
+    local targetPos = ref and Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z) or getPivotPos(lizzy)
+    local label = lizzy:FindFirstChild("Label")
+    if label and label:IsA("BasePart") then
+        targetPos = Vector3.new(label.Position.X, hrp.Position.Y, label.Position.Z)
+    end
+
+    setStatus(true, "Walking to Lizzy...")
+    local mr = walkTo(hrp, targetPos, id, false)
+    if mr == "stopped" then return "stopped" end
+    local newHrp = getAliveHRP() or hrp
+    hrp = newHrp
+
+    local function face()
+        if hrp.Parent and ref then
+            local fp = Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z)
+            if (fp - hrp.Position).Magnitude > 0.1 then
+                pcall(function() hrp.CFrame = CFrame.lookAt(hrp.Position, fp) end)
+            end
+        end
+    end
+
+    face()
+    task.wait(0.25)
+    setStatus(true, "Talking to Lizzy (E)...")
+
+    local el = 0
+    local dlgSeen = false
+    local lastTry = -999
+    local prompt = lizzy:FindFirstChildOfClass("ProximityPrompt")
+    if not prompt then
+        for _, d in ipairs(lizzy:GetDescendants()) do
+            if d:IsA("ProximityPrompt") then prompt = d break end
+        end
+    end
+
+    while el < DIALOGUE_TIMEOUT do
+        if closed or runId ~= id or not running then return "stopped" end
+        if findAnyDialogueGui() or findActionBtn() then
+            dlgSeen = true
+            break
+        end
+        if (hrp.Position - targetPos).Magnitude > 6 then
+            pcall(function()
+                local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
+                if hum then hum:MoveTo(targetPos) end
+            end)
+        end
+        if os.clock() - lastTry >= PROMPT_RETRY_INTERVAL then
+            lastTry = os.clock()
+            face()
+            triggerPrompt(lizzy, prompt)
+            pressEHold(0.55)
+        end
+        task.wait(0.1)
+        el = el + 0.1
+    end
+
+    if not dlgSeen then
+        setStatus(false, "Lizzy UI did not open")
+        logError("Lizzy", "Could not open Lizzy dialogue while walking to Lizzy")
+        return "failed"
+    end
+
+    task.wait(0.25)
+    local clicks = 0
+    for _ = 1, DIALOGUE_MAX_CLICKS do
+        if closed or runId ~= id or not running then return "stopped" end
+        local btn = findActionBtn()
+        if not btn then break end
+        fireButton(btn)
+        clicks = clicks + 1
+        setStatus(true, "Lizzy: clicked (" .. clicks .. ")")
+        task.wait(0.45)
+        if not findAnyDialogueGui() and not findActionBtn() then break end
+    end
+
+    if clicks > 0 then
+        markLizzyComplete()
+        setStatus(true, "Lizzy reward claimed!")
+        sendWebhook("🏆 Lizzy Completed", "Player answered Yes to Lizzy and claimed free money!", 15844367)
+        return "done"
+    end
+
+    setStatus(false, "Lizzy interaction failed")
+    logError("Lizzy", "Dialogue opened but no Yes/affirmative button found")
+    return "failed"
+end
 
 -- Star Trip
 local function doStarTrip(hrp, id)
@@ -2154,6 +2344,19 @@ local function resetFarmState()
 end
 
 local function runLoop(id)
+    -- Lizzy once at farm start
+    if not lizzyCheckedThisRun then
+        lizzyCheckedThisRun = true
+        local hrp0 = getAliveHRP()
+        if hrp0 then
+            local lres = doLizzyTrip(hrp0, id)
+            if lres == "stopped" then
+                lizzyCheckedThisRun = false
+                if closed then return end
+            end
+        end
+    end
+
     while running and runId == id and not closed do
         local hrp = getAliveHRP()
         if not hrp then
@@ -2277,6 +2480,7 @@ addConn(startBtn.MouseButton1Click:Connect(function()
             setStarRunning(false)
             clearPathViz()
         end
+        lizzyCheckedThisRun = false
         refreshObstacleCache(true)
         runId = runId + 1
         setRunning(true)
