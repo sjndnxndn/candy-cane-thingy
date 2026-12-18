@@ -1,4 +1,4 @@
-print("CaneRush v1.35 loaded")
+print("CaneRush v1.36 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,9 +8,9 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.35"
+local VERSION = "1.36"
 
-local WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
+local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
 local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local MAX_UP = 35
@@ -85,7 +85,7 @@ end
 -- Webhook
 local webhookCooldowns = {}
 local function sendWebhook(title, desc, color)
-    if not WEBHOOK_URL or WEBHOOK_URL == "" or string.find(WEBHOOK_URL, "YOUR_WEBHOOK", 1, true) then return end
+    if not WEBHOOK_URL or WEBHOOK_URL == "" then return end
     local ok, body = pcall(function()
         return HttpService:JSONEncode({
             username = "CaneRush Logger",
@@ -151,6 +151,40 @@ pcall(function() KEY_E = Enum.KeyCode.E end)
 local function isInOurGui(obj)
     if not screenGui or not obj then return false end
     return obj == screenGui or obj:IsDescendantOf(screenGui)
+end
+
+-- Restored visibility helpers (were missing in v1.35 → caused line 442 nil call)
+local function isOnScreen(obj)
+    if not obj then return false end
+    local ok, pos, size = pcall(function()
+        return obj.AbsolutePosition, obj.AbsoluteSize
+    end)
+    if not ok or not pos or not size then return false end
+    if size.X <= 0 or size.Y <= 0 then return false end
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    if pos.X + size.X < -100 or pos.Y + size.Y < -100 then return false end
+    if pos.X > vp.X + 100 or pos.Y > vp.Y + 100 then return false end
+    return true
+end
+
+local function isGuiTrulyVisible(obj)
+    if not obj then return false end
+    local cur = obj
+    local depth = 0
+    while cur and cur ~= game and depth < 30 do
+        if cur:IsA("ScreenGui") or cur:IsA("LayerCollector") then
+            if not cur.Enabled then return false end
+        elseif cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+            if cur:IsA("TextLabel") or cur:IsA("TextButton") or cur:IsA("TextBox") then
+                if cur.TextTransparency and cur.TextTransparency >= 0.99 then return false end
+            end
+        end
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return isOnScreen(obj)
 end
 
 -- Path visualization
@@ -744,7 +778,6 @@ local function resetCharacterForRecovery(hrp, reason)
     return false
 end
 
--- Pathfinding with 5s recompute, path visualization, spawn recovery, and auto-continue after reset
 local function walkTo(hrp, targetOrGetter, id, isStar)
     local activeHrp, activeHum = getAliveHRP()
     if not activeHrp then
@@ -768,7 +801,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             return "stopped"
         end
 
-        -- If character died/reset: wait for respawn and continue automatically
         if not activeHrp or not activeHrp.Parent or not activeHum or not activeHum.Parent or activeHum.Health <= 0 then
             clearPathViz()
             if setStatus then setStatus(true, "Respawned - continuing farm...") end
@@ -862,7 +894,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                     if spawnFailCount >= 2 or (os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT) then
                         resetCharacterForRecovery(activeHrp, "No path to spawn")
                         task.wait(1.0)
-                        -- loop continues and waits for respawn without stopping farm
                     end
                 end
             end
@@ -1222,6 +1253,7 @@ infoLbl.BackgroundTransparency = 1
 infoLbl.TextColor3 = Color3.new(1, 1, 1)
 infoLbl.TextScaled = true
 infoLbl.Font = Enum.Font.Gotham
+infoLbl.Text = "Backpack: 0/0"
 infoLbl.Parent = frame
 
 statusLbl = Instance.new("TextLabel")
@@ -1310,8 +1342,8 @@ starBtn.Parent = frame
 
 updateInfo = function()
     if infoLbl then
-        local bpc, bpm = getBackpackHudCount()
-        if bpc and bpm then
+        local ok, bpc, bpm = pcall(getBackpackHudCount)
+        if ok and bpc and bpm then
             infoLbl.Text = "Backpack: " .. bpc .. "/" .. bpm
         else
             infoLbl.Text = "Canes: " .. collectedCount .. "/" .. maxCanes
@@ -2064,7 +2096,6 @@ end
 
 addConn(closeBtn.MouseButton1Click:Connect(closeGui))
 
--- Do NOT stop farm on respawn; just clear pickup cache and let loops wait/resume
 addConn(player.CharacterAdded:Connect(function()
     if closed then return end
     table.clear(collected)
@@ -2081,5 +2112,5 @@ addConn(player.CharacterAdded:Connect(function()
     end
 end))
 
-updateInfo()
+pcall(updateInfo)
 sendWebhook("✅ Script Loaded", "CaneRush v" .. VERSION .. " loaded for player **" .. player.Name .. "**", 3066993)
