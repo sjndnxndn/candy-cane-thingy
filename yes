@@ -7,7 +7,7 @@ local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.20"
+local VERSION = "1.21"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
@@ -79,8 +79,19 @@ local function addConn(conn)
 end
 
 --========================================================
--- Executor helpers
+-- Safe Enum / Executor helpers
 --========================================================
+local function safeKeyCode(name, fallback)
+	local ok, code = pcall(function()
+		return Enum.KeyCode[name]
+	end)
+	if ok and code then return code end
+	return fallback
+end
+
+local KEY_E = safeKeyCode("E", nil)
+local KEY_X = safeKeyCode("ButtonX", KEY_E)
+
 local function getGlobalFunction(name)
 	local ok, fn = pcall(function()
 		if rawget(getfenv(), name) then return rawget(getfenv(), name) end
@@ -349,7 +360,6 @@ local function getStarBodyPart(star)
 	return nil
 end
 
--- Returns the ProximityPrompt on Star (usually Label -> PromptPoint -> StarPrompt)
 local function getStarPrompt(star)
 	if not star then return nil end
 	local label = star:FindFirstChild("Label")
@@ -368,19 +378,6 @@ local function getStarPrompt(star)
 	if fallback then return fallback end
 	local desc = star:FindFirstChild("StarPrompt", true)
 	if desc and desc:IsA("ProximityPrompt") then return desc end
-	return nil
-end
-
--- PromptPoint may be an Attachment or BasePart
-local function getPromptPointObj(star)
-	if not star then return nil end
-	local label = star:FindFirstChild("Label")
-	if label then
-		local pp = label:FindFirstChild("PromptPoint")
-		if pp and (pp:IsA("Attachment") or pp:IsA("BasePart")) then
-			return pp
-		end
-	end
 	return nil
 end
 
@@ -448,7 +445,6 @@ local function getStarFrontPosition(star, hrp)
 	return Vector3.new(front.X, groundY + 3, front.Z), ref
 end
 
--- Approach position near a world point (e.g. PromptPoint attachment)
 local function getApproachPositionNearPoint(worldPos, hrp, distance)
 	if not worldPos then return nil end
 	local from = hrp and hrp.Position or Vector3.new()
@@ -520,7 +516,6 @@ local function getStarLightHudCount()
 		end
 	end
 
-	-- 1. Label itself contains count + star/light/return word
 	for _, lbl in ipairs(labels) do
 		local t = string.lower(tostring(lbl.Text or ""))
 		local cur, max = parseCountText(t)
@@ -531,7 +526,6 @@ local function getStarLightHudCount()
 		end
 	end
 
-	-- 2. Label says "Return to Star!" or "Star's lights" -> find X/Y nearby
 	for _, lbl in ipairs(labels) do
 		local t = string.lower(tostring(lbl.Text or ""))
 		if string.find(t, "return to star", 1, true)
@@ -556,7 +550,6 @@ local function getStarLightHudCount()
 		end
 	end
 
-	-- 3. Any visible X / 100 on left half of screen
 	local cam = workspace.CurrentCamera
 	local vpSize = cam and cam.ViewportSize or Vector2.new(1920, 1080)
 	for _, lbl in ipairs(labels) do
@@ -662,7 +655,6 @@ local function getStarLightsList()
 	local curHud, maxHud = getStarLightHudCount()
 	local remainingHud = (curHud and maxHud) and math.max(maxHud - curHud, 0) or nil
 
-	-- 1. Named StarLight anywhere
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj:IsA("BasePart") or obj:IsA("Model") then
 			local n = string.lower(obj.Name)
@@ -674,7 +666,6 @@ local function getStarLightsList()
 	end
 	if #list > 0 then return list end
 
-	-- 2. Direct UUID parts in Workspace with PointLight
 	for _, obj in ipairs(workspace:GetChildren()) do
 		if (obj:IsA("BasePart") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and hasPointLight(obj) then
 			add(obj)
@@ -682,7 +673,6 @@ local function getStarLightsList()
 	end
 	if #list > 0 then return list end
 
-	-- 3. UUID folder in Workspace
 	local bestFolder, bestScore = nil, -1
 	for _, obj in ipairs(workspace:GetChildren()) do
 		if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and not isPresentLike(obj) then
@@ -744,7 +734,7 @@ local function countUncollectedLights()
 end
 
 --========================================================
--- Pickup lookup (UUID/obfuscated in Workspace, no "cane" name)
+-- Pickup lookup
 --========================================================
 local function getCanesList()
 	local list = {}
@@ -804,7 +794,7 @@ local function getCanesList()
 end
 
 --========================================================
--- Touch helper for UUID pickups
+-- Touch helper
 --========================================================
 local function touchPartWithCharacter(hrp, target)
 	if not hrp or not target then return end
@@ -999,9 +989,10 @@ local function findDialogueGui()
 end
 
 --========================================================
--- Robust prompt trigger (E / Gamepad X / direct signals / screen click)
+-- Prompt trigger (safe + comprehensive)
 --========================================================
 local function pressKey(keyCode, hold)
+	if not keyCode then return end
 	hold = hold or 0.15
 	local keypressFn = getGlobalFunction("keypress")
 	local keyreleaseFn = getGlobalFunction("keyrelease")
@@ -1010,16 +1001,15 @@ local function pressKey(keyCode, hold)
 		pcall(keypressFn, keyCode)
 		task.wait(hold)
 		pcall(keyreleaseFn, keyCode)
-	else
-		-- proper 4th arg false (not gameProcessed)
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, keyCode, false, false)
-		end)
-		task.wait(hold)
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(false, keyCode, false, false)
-		end)
 	end
+
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, false)
+	end)
+	task.wait(hold)
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(false, keyCode, false, false)
+	end)
 end
 
 local function invokeSignalConnections(signal, ...)
@@ -1048,125 +1038,114 @@ local function invokeSignalConnections(signal, ...)
 end
 
 local function triggerPromptComprehensive(target, promptOverride)
-	local prompt = promptOverride
-	if not prompt then
-		if target then
-			if target:IsA("ProximityPrompt") then
-				prompt = target
-			else
-				prompt = target:FindFirstChildOfClass("ProximityPrompt")
-				if not prompt then
-					for _, d in ipairs(target:GetDescendants()) do
-						if d:IsA("ProximityPrompt") then prompt = d break end
+	pcall(function()
+		local prompt = promptOverride
+		if not prompt then
+			if target then
+				if target:IsA("ProximityPrompt") then
+					prompt = target
+				else
+					prompt = target:FindFirstChildOfClass("ProximityPrompt")
+					if not prompt then
+						for _, d in ipairs(target:GetDescendants()) do
+							if d:IsA("ProximityPrompt") then prompt = d break end
+						end
 					end
 				end
 			end
 		end
-	end
-	if not prompt then return false end
+		if not prompt then return end
 
-	pcall(function()
-		prompt.Enabled = true
-		prompt.MaxActivationDistance = 1000
-		prompt.RequiresLineOfSight = false
-		prompt.HoldDuration = 0
-		prompt.KeyboardKeyCode = Enum.KeyCode.E
-		prompt.GamepadKeyCode = Enum.KeyCode.ButtonX
-		prompt.ClickablePrompt = true
-	end)
+		pcall(function()
+			prompt.Enabled = true
+			prompt.MaxActivationDistance = 1000
+			prompt.RequiresLineOfSight = false
+			prompt.HoldDuration = 0
+			if KEY_E then prompt.KeyboardKeyCode = KEY_E end
+			if KEY_X then prompt.GamepadKeyCode = KEY_X end
+			pcall(function() prompt.ClickablePrompt = true end)
+		end)
 
-	local worldPos = getPromptWorldPosition(prompt)
+		local worldPos = getPromptWorldPosition(prompt)
 
-	-- 1. fireproximityprompt
-	local firepromptFn = getGlobalFunction("fireproximityprompt")
-	if firepromptFn then
-		pcall(firepromptFn, prompt)
-	end
+		-- 1. fireproximityprompt
+		local firepromptFn = getGlobalFunction("fireproximityprompt")
+		if firepromptFn then
+			pcall(firepromptFn, prompt)
+		end
 
-	-- 2. getconnections direct invocation
-	if prompt.Triggered then
-		invokeSignalConnections(prompt.Triggered, player)
-	end
-	if ProximityPromptService and ProximityPromptService.PromptTriggered then
-		invokeSignalConnections(ProximityPromptService.PromptTriggered, prompt, player)
-	end
-
-	-- 3. firesignal
-	local firesignalFn = getGlobalFunction("firesignal")
-	if firesignalFn then
+		-- 2. direct getconnections invocation
 		if prompt.Triggered then
-			pcall(firesignalFn, prompt.Triggered, player)
-			pcall(firesignalFn, prompt.Triggered, prompt, player)
-			pcall(firesignalFn, prompt.Triggered)
-		end
-		if prompt.PromptButtonHoldBegan then
-			pcall(firesignalFn, prompt.PromptButtonHoldBegan)
-		end
-		if prompt.PromptButtonHoldEnded then
-			pcall(firesignalFn, prompt.PromptButtonHoldEnded)
+			pcall(invokeSignalConnections, prompt.Triggered, player)
 		end
 		if ProximityPromptService and ProximityPromptService.PromptTriggered then
-			pcall(firesignalFn, ProximityPromptService.PromptTriggered, prompt, player)
+			pcall(invokeSignalConnections, ProximityPromptService.PromptTriggered, prompt, player)
 		end
-	end
 
-	-- 4. InputHoldBegin/End
-	pcall(function() prompt:InputHoldBegin() end)
-	task.wait(0.08)
-	pcall(function() prompt:InputHoldEnd() end)
-
-	-- 5. keypress E and gamepad X
-	pressKey(Enum.KeyCode.E, 0.15)
-	pressKey(Enum.KeyCode.ButtonX, 0.15)
-
-	-- 6. VirtualInputManager E and ButtonX
-	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, false)
-		task.wait(0.12)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, false)
-		task.wait(0.05)
-		VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.ButtonX, false, false)
-		task.wait(0.12)
-		VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.ButtonX, false, false)
-	end)
-
-	-- 7. Click prompt's 3D-projected screen position
-	if worldPos then
-		local cam = workspace.CurrentCamera
-		if cam then
-			local ok, screenPos, onScreen = pcall(function()
-				local v, os = cam:WorldToViewportPoint(worldPos)
-				return v, os
-			end)
-			if ok and onScreen and screenPos then
-				pcall(function()
-					VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
-					task.wait(0.05)
-					VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
-				end)
+		-- 3. firesignal
+		local firesignalFn = getGlobalFunction("firesignal")
+		if firesignalFn then
+			if prompt.Triggered then
+				pcall(firesignalFn, prompt.Triggered, player)
+				pcall(firesignalFn, prompt.Triggered, prompt, player)
+				pcall(firesignalFn, prompt.Triggered)
+			end
+			if prompt.PromptButtonHoldBegan then
+				pcall(firesignalFn, prompt.PromptButtonHoldBegan)
+			end
+			if prompt.PromptButtonHoldEnded then
+				pcall(firesignalFn, prompt.PromptButtonHoldEnded)
+			end
+			if ProximityPromptService and ProximityPromptService.PromptTriggered then
+				pcall(firesignalFn, ProximityPromptService.PromptTriggered, prompt, player)
 			end
 		end
-	end
 
-	-- 8. ClickDetector fallback
-	if target then
-		for _, obj in ipairs(target:GetDescendants()) do
-			if obj:IsA("ClickDetector") then
-				local fireclickFn = getGlobalFunction("fireclickdetector")
-				if fireclickFn then
-					pcall(fireclickFn, obj)
+		-- 4. InputHold
+		pcall(function() prompt:InputHoldBegin() end)
+		task.wait(0.08)
+		pcall(function() prompt:InputHoldEnd() end)
+
+		-- 5. keypress E and Gamepad X
+		pressKey(KEY_E, 0.15)
+		if KEY_X and KEY_X ~= KEY_E then
+			pressKey(KEY_X, 0.15)
+		end
+
+		-- 6. Click 3D-projected prompt position
+		if worldPos then
+			local cam = workspace.CurrentCamera
+			if cam then
+				local ok, screenPos, onScreen = pcall(function()
+					local v, os = cam:WorldToViewportPoint(worldPos)
+					return v, os
+				end)
+				if ok and onScreen and screenPos then
+					pcall(function()
+						VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
+						task.wait(0.05)
+						VirtualInputManager:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
+					end)
 				end
-				pcall(function()
-					if obj.MouseClick and obj.MouseClick.Fire then
-						obj.MouseClick:Fire()
-					end
-				end)
-				break
 			end
 		end
-	end
 
-	return true
+		-- 7. ClickDetector fallback
+		if target then
+			for _, obj in ipairs(target:GetDescendants()) do
+				if obj:IsA("ClickDetector") then
+					local fireclickFn = getGlobalFunction("fireclickdetector")
+					if fireclickFn then pcall(fireclickFn, obj) end
+					pcall(function()
+						if obj.MouseClick and obj.MouseClick.Fire then
+							obj.MouseClick:Fire()
+						end
+					end)
+					break
+				end
+			end
+		end
+	end)
 end
 
 local function triggerStarPrompt(star, hrp)
@@ -1185,12 +1164,14 @@ end
 
 local function triggerPromptObject(target)
 	if not target then return false end
-	return triggerPromptComprehensive(target, nil)
+	triggerPromptComprehensive(target, nil)
+	return true
 end
 
 local function activatePromptOnObject(target)
 	if not target then return false end
-	return triggerPromptComprehensive(target, nil)
+	triggerPromptComprehensive(target, nil)
+	return true
 end
 
 --========================================================
@@ -1888,7 +1869,6 @@ doStarQuestTrip = function(hrp, myId)
 			break
 		end
 
-		-- If no UI after a couple seconds, step closer to PromptPoint attachment
 		if not movedCloser and elapsed >= CLOSE_APPROACH_AFTER then
 			movedCloser = true
 			local prompt = getStarPrompt(star)
@@ -2017,7 +1997,7 @@ collectStarLights = function(hrp, myId)
 		touchPartWithCharacter(hrp, best)
 		triggerPromptObject(best)
 		activatePromptOnObject(best)
-		pressKey(Enum.KeyCode.E, 0.1)
+		pressKey(KEY_E, 0.1)
 		task.wait(0.35)
 
 		lightAttempts[best] = (lightAttempts[best] or 0) + 1
