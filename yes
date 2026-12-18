@@ -1,4 +1,4 @@
-print("CaneRush v1.29 loaded")
+print("CaneRush v1.30 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -7,17 +7,17 @@ local PPS = game:GetService("ProximityPromptService")
 local PathfindingService = game:GetService("PathfindingService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.29"
+local VERSION = "1.30"
 local MIN_SPEED, MAX_SPEED, DEFAULT_SPEED = 16, 50, 30
 local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local MAX_UP = 35
 local REACHED_DISTANCE = 3.5
 local DEPOSIT_WAIT = 1.2
 
-local STAR_FRONT_DISTANCE = 3
+local STAR_FRONT_DISTANCE = 2.5
 local DIALOGUE_TIMEOUT = 8
 local DIALOGUE_MAX_CLICKS = 8
-local PROMPT_RETRY_INTERVAL = 0.6
+local PROMPT_RETRY_INTERVAL = 0.55
 local STAR_MAX_ATTEMPTS = 3
 local STAR_ATTEMPT_PAUSE = 0.8
 local QUEST_LIGHTS_REQUIRED = 100
@@ -83,7 +83,6 @@ local function isInOurGui(obj)
     return obj == screenGui or obj:IsDescendantOf(screenGui)
 end
 
--- Completion file
 local function readCompleted()
     local isf = getGF("isfile")
     local rf = getGF("readfile")
@@ -231,7 +230,6 @@ local function resolveDeposit()
     return FALLBACK_DEPOSIT_POS, "Fallback", nil
 end
 
--- HUD / UUID / Present helpers
 local function parseCount(t)
     if not t then return nil, nil end
     local a, b = tostring(t):match("(%d+)%s*/%s*(%d+)")
@@ -465,21 +463,12 @@ local function getPickups()
     return list
 end
 
--- Walking with PathfindingService
 local function loopActive(isStar, id)
     if isStar then return starRunning and starRunId == id end
     return running and runId == id
 end
 
-local function getGroundPoint(x, z, refY)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    if player.Character then params.FilterDescendantsInstances = { player.Character } end
-    local res = workspace:Raycast(Vector3.new(x, refY + 12, z), Vector3.new(0, -100, 0), params)
-    if res then return res.Position end
-    return Vector3.new(x, refY, z)
-end
-
+-- Continuous walking with PathfindingService (no chunk stops/pauses)
 local function walkTo(hrp, targetOrGetter, id, isStar)
     local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
     if not hum then return "dead" end
@@ -487,6 +476,12 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
     local function stopMoving()
         pcall(function() hum:MoveTo(hrp.Position) end)
     end
+
+    local currentWps = nil
+    local wpIndex = 1
+    local lastPathTime = 0
+    local stuckTime = os.clock()
+    local lastPos = hrp.Position
 
     while true do
         if closed or not loopActive(isStar, id) then
@@ -496,6 +491,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         if not hrp.Parent or not hum.Parent or hum.Health <= 0 then
             return "dead"
         end
+
         local targetPos = targetOrGetter
         if type(targetOrGetter) == "function" then targetPos = targetOrGetter() end
         if not targetPos then
@@ -503,76 +499,68 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             return "stopped"
         end
 
-        -- Project target onto ground level near our Y if needed
-        local dist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
-        if dist <= REACHED_DISTANCE then
+        local flatDist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
+        if flatDist <= REACHED_DISTANCE then
             stopMoving()
             return "arrived"
         end
 
-        local path = PathfindingService:CreatePath({
-            AgentRadius = 2,
-            AgentHeight = 5,
-            AgentCanJump = true,
-            WaypointSpacing = 5,
-        })
-        local ok = pcall(function()
-            path:ComputeAsync(hrp.Position, targetPos)
-        end)
-
-        if ok and path.Status == Enum.PathStatus.Success then
-            local wps = path:GetWaypoints()
-            local reachedEnd = false
-            for i = 2, #wps do
-                if closed or not loopActive(isStar, id) or not hrp.Parent or not hum.Parent then break end
-                local wp = wps[i]
-                local wpos = wp.Position
-                if wp.Action == Enum.PathWaypointAction.Jump then
-                    pcall(function() hum.Jump = true end)
-                end
-                pcall(function() hum:MoveTo(wpos) end)
-
-                local t0 = os.clock()
-                while true do
-                    if closed or not loopActive(isStar, id) or not hrp.Parent or not hum.Parent then break end
-                    local d = (hrp.Position - wpos).Magnitude
-                    if d <= 3 then break end
-                    if i == #wps and (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude <= REACHED_DISTANCE then
-                        reachedEnd = true
-                        break
-                    end
-                    if os.clock() - t0 > 3.5 then
-                        pcall(function() hum.Jump = true end)
-                        break
-                    end
-                    task.wait(0.08)
-                end
-                if reachedEnd then break end
-            end
-            if reachedEnd or (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude <= REACHED_DISTANCE + 1 then
-                stopMoving()
-                return "arrived"
-            end
-        else
-            -- Fallback: direct move + jump
-            pcall(function() hum:MoveTo(targetPos) end)
-            local t0 = os.clock()
-            while os.clock() - t0 < 2.5 do
-                if closed or not loopActive(isStar, id) or not hrp.Parent or not hum.Parent then break end
-                if (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude <= REACHED_DISTANCE then
-                    stopMoving()
-                    return "arrived"
-                end
-                if math.abs(hrp.AssemblyLinearVelocity.Y) < 1 and hum.MoveDirection.Magnitude > 0.1 then
-                    pcall(function() hum.Jump = true end)
-                end
-                task.wait(0.1)
+        -- Recompute path periodically or when we don't have one
+        if (not currentWps) or (os.clock() - lastPathTime > 2.0) then
+            lastPathTime = os.clock()
+            local path = PathfindingService:CreatePath({
+                AgentRadius = 2,
+                AgentHeight = 5,
+                AgentCanJump = true,
+                WaypointSpacing = 8,
+            })
+            local ok = pcall(function()
+                path:ComputeAsync(hrp.Position, targetPos)
+            end)
+            if ok and path.Status == Enum.PathStatus.Success then
+                currentWps = path:GetWaypoints()
+                wpIndex = 2
+            else
+                currentWps = nil
             end
         end
+
+        if currentWps and currentWps[wpIndex] then
+            local wp = currentWps[wpIndex]
+            local wpos = wp.Position
+            if wp.Action == Enum.PathWaypointAction.Jump then
+                pcall(function() hum.Jump = true end)
+            end
+            hum:MoveTo(wpos)
+            local d = (hrp.Position - wpos).Magnitude
+            if d <= 2.5 then
+                wpIndex = wpIndex + 1
+                if not currentWps[wpIndex] then
+                    currentWps = nil
+                end
+            end
+        else
+            -- Direct move fallback (continuous, no pausing)
+            hum:MoveTo(targetPos)
+        end
+
+        -- Unstuck: jump if we haven't moved much
+        if (hrp.Position - lastPos).Magnitude < 0.5 then
+            if os.clock() - stuckTime > 1.2 then
+                pcall(function() hum.Jump = true end)
+                stuckTime = os.clock()
+                currentWps = nil
+                lastPathTime = 0
+            end
+        else
+            lastPos = hrp.Position
+            stuckTime = os.clock()
+        end
+
+        task.wait(0.08)
     end
 end
 
--- Touch & Prompt helpers
 local function touchPart(hrp, target)
     if not hrp or not target then return end
     local tp = nil
@@ -805,7 +793,6 @@ local function findDialogueGui()
     return nil
 end
 
--- GUI
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
@@ -1097,7 +1084,6 @@ addConn(UIS.InputEnded:Connect(function(i)
     end
 end))
 
--- Star Trip (walk to Star, face, press E, click dialogue)
 local function doStarTrip(hrp, id)
     local star = getStarNpc()
     if not star then
@@ -1108,7 +1094,6 @@ local function doStarTrip(hrp, id)
     local bCur, bMax = getStarHudCount()
     local completeBefore = bCur ~= nil and bMax ~= nil and bMax > 0 and bCur >= bMax
 
-    -- Target Star's position directly (X,Z on ground)
     local targetPos = ref and Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z) or getPivotPos(star)
     local label = star:FindFirstChild("Label")
     if label and label:IsA("BasePart") then
@@ -1158,7 +1143,6 @@ local function doStarTrip(hrp, id)
             dlgSeen = true
             break
         end
-        -- If drifted away, walk closer
         if (hrp.Position - targetPos).Magnitude > 6 then
             pcall(function()
                 local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
@@ -1170,7 +1154,6 @@ local function doStarTrip(hrp, id)
             face()
             local prompt = getStarPrompt(star)
             triggerPrompt(star, prompt)
-            -- Direct E hold as primary PC method
             pressEHold(0.6)
         end
         task.wait(0.1)
@@ -1255,7 +1238,6 @@ local function collectStarLights(hrp, id)
     return true
 end
 
--- Shop
 local function isRed(c)
     return c.R > 0.5 and (c.R - c.G) > 0.15 and (c.R - c.B) > 0.15
 end
@@ -1402,7 +1384,6 @@ local function doShopTrip(hrp, id)
     return true
 end
 
--- Star Loop
 local function starLoop(id)
     if isMarkedComplete() then
         setStatus(true, "You have completed the Star Quest!")
@@ -1455,7 +1436,6 @@ local function starLoop(id)
     if starRunId == id and not closed then setStarRunning(false) end
 end
 
--- Main Loop
 local function runLoop(id)
     while running and runId == id and not closed do
         local char = player.Character
