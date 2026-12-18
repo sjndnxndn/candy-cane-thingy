@@ -1,4 +1,4 @@
-print("CaneRush v1.43 loaded")
+print("CaneRush v1.44 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.43"
+local VERSION = "1.44"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -29,6 +29,10 @@ local OBSTACLE_STEER_TIME = 1.4
 local STEER_COOLDOWN = 2.2
 local JUMP_COOLDOWN = 0.45
 local OBSTACLE_CACHE_TIME = 8.0
+
+local LOOP_ESCAPE_DISTANCE = 20
+local LOOP_DETECT_WINDOW = 15.0
+local LOOP_DETECT_COUNT = 3
 
 local DIALOGUE_TIMEOUT = 8
 local DIALOGUE_MAX_CLICKS = 8
@@ -1056,7 +1060,7 @@ local function raycastWorkspace(origin, dir, dist, excludeList)
     return workspace:Raycast(origin, dir * dist, params)
 end
 
--- Pathfinding: skip behind waypoints, steer cooldown, fresh path after steer
+-- Pathfinding with loop escape (20 studs left/right)
 local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
     local reachDist = stopDist or REACHED_DISTANCE
     local activeHrp, activeHum = getAliveHRP()
@@ -1080,6 +1084,19 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
     local steerTarget = nil
     local steerUntil = 0
     local steerCooldownUntil = 0
+
+    -- loop detection
+    local loopEvents = {}
+    local function registerLoopEvent()
+        local now = os.clock()
+        local kept = {}
+        for _, t in ipairs(loopEvents) do
+            if now - t <= LOOP_DETECT_WINDOW then table.insert(kept, t) end
+        end
+        table.insert(kept, now)
+        loopEvents = kept
+        return #kept
+    end
 
     local function getMoveDir(fromPos, toPos)
         local d = Vector3.new(toPos.X - fromPos.X, 0, toPos.Z - fromPos.Z)
@@ -1173,6 +1190,52 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         activeHum:MoveTo(steerTarget)
     end
 
+    -- LOOP ESCAPE: go 20 studs left or right
+    local function startEscape20(moveDir)
+        if not activeHum or not activeHum.Parent then return end
+        local dir = moveDir
+        if not dir or dir.Magnitude < 0.1 then
+            dir = Vector3.new(0, 0, -1)
+        end
+        local left = Vector3.new(-dir.Z, 0, dir.X)
+        local right = -left
+        local excl = { player.Character, pathVizFolder }
+        local from = activeHrp.Position + Vector3.new(0, 1.0, 0)
+        local leftHit = raycastWorkspace(from, left, LOOP_ESCAPE_DISTANCE + 4, excl)
+        local rightHit = raycastWorkspace(from, right, LOOP_ESCAPE_DISTANCE + 4, excl)
+        local leftFree = (not leftHit) and (LOOP_ESCAPE_DISTANCE + 4) or (leftHit.Position - from).Magnitude
+        local rightFree = (not rightHit) and (LOOP_ESCAPE_DISTANCE + 4) or (rightHit.Position - from).Magnitude
+        local sideDir = (leftFree >= rightFree) and left or right
+
+        local function computeEscapePoint(sdir)
+            local sp = activeHrp.Position + sdir * LOOP_ESCAPE_DISTANCE
+            local groundParams = RaycastParams.new()
+            groundParams.FilterType = Enum.RaycastFilterType.Exclude
+            groundParams.FilterDescendantsInstances = excl
+            local gy = activeHrp.Position.Y
+            local res = workspace:Raycast(Vector3.new(sp.X, activeHrp.Position.Y + 12, sp.Z), Vector3.new(0, -80, 0), groundParams)
+            if res then gy = res.Position.Y end
+            return Vector3.new(sp.X, gy, sp.Z)
+        end
+
+        local cand = computeEscapePoint(sideDir)
+        if isPointBlocked(cand, 2.0) then
+            sideDir = (sideDir == left) and right or left
+            cand = computeEscapePoint(sideDir)
+        end
+
+        steerTarget = cand
+        steerUntil = os.clock() + 4.0
+        steerCooldownUntil = os.clock() + 2.0
+        currentWps = nil
+        lastPathTime = 0
+        recoveryMode = false
+        spawnFailCount = 0
+        stuckActions = 0
+        if setStatus then setStatus(true, "Stuck in loop - escaping 20 studs " .. (sideDir == left and "left" or "right") .. "...") end
+        activeHum:MoveTo(steerTarget)
+    end
+
     while true do
         if closed or not loopActive(isStar, id) then
             clearPathViz()
@@ -1252,7 +1315,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             end
         end
 
-        -- Recompute path every 5s or when missing
         if (not currentWps) or (os.clock() - lastPathTime >= PATH_RECOMPUTE_INTERVAL) then
             lastPathTime = os.clock()
             local goal = recoveryMode and getSpawnPosition() or targetPos
@@ -1269,12 +1331,10 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
             if ok and path.Status == Enum.PathStatus.Success then
                 currentWps = path:GetWaypoints()
                 drawPathViz(currentWps, goal, recoveryMode)
-                -- Skip leading waypoints that are behind the character
                 local startIdx = math.min(2, #currentWps)
                 for i = 2, #currentWps do
                     local wpos = currentWps[i].Position
                     if i < #currentWps and isBehind(activeHrp.Position, wpos, goal) then
-                        -- skip
                     else
                         startIdx = i
                         break
@@ -1298,8 +1358,15 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                 else
                     spawnFailCount = spawnFailCount + 1
                     if spawnFailCount >= 2 or (os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT) then
-                        resetCharacterForRecovery(activeHrp, "No path to spawn")
-                        task.wait(1.0)
+                        local evCount = registerLoopEvent()
+                        if evCount >= LOOP_DETECT_COUNT then
+                            loopEvents = {}
+                            local fallbackDir = getMoveDir(activeHrp.Position, targetPos)
+                            startEscape20(fallbackDir)
+                        else
+                            resetCharacterForRecovery(activeHrp, "No path to spawn")
+                            task.wait(1.0)
+                        end
                     end
                 end
             end
@@ -1330,12 +1397,10 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
 
             local excl = { player.Character, pathVizFolder }
 
-            -- Standing on top of tree/house?
             local downHit = raycastWorkspace(activeHrp.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, -1, 0), 8, excl)
             if downHit and isTreeOrHouseInst(downHit.Instance) and now > steerCooldownUntil then
                 startSteerAroundObstacle(downHit.Instance, moveDir)
             elseif currentWps and currentWps[wpIndex] then
-                -- Skip intermediate waypoints that ended up behind us
                 while currentWps and wpIndex < #currentWps and isBehind(activeHrp.Position, currentWps[wpIndex].Position, targetPos) do
                     wpIndex = wpIndex + 1
                 end
@@ -1344,7 +1409,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                     local wpos = wp.Position
                     local handled = false
 
-                    -- Waypoint on top of tree?
                     if wpos.Y - activeHrp.Position.Y > 5 and now > steerCooldownUntil then
                         local near = findNearestObstaclePart(wpos)
                         if near then
@@ -1353,7 +1417,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                         end
                     end
 
-                    -- Tree/house directly blocking path to waypoint?
                     if not handled and now > steerCooldownUntil then
                         local dirW = Vector3.new(wpos.X - activeHrp.Position.X, 0, wpos.Z - activeHrp.Position.Z)
                         local distW = dirW.Magnitude
@@ -1419,19 +1482,31 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
                         end
 
                         if stuckActions >= STUCK_MAX_ACTIONS then
-                            recoveryMode = true
-                            recoveryStart = os.clock()
-                            spawnFailCount = 0
-                            if setStatus then setStatus(false, "Stuck! Trying to go to spawn...") end
-                            notifyStuck(treeHit and "Blocked by tree/house" or (obsHit and "Blocked by obstacle" or "Stuck on nothing"))
+                            local evCount = registerLoopEvent()
+                            if evCount >= LOOP_DETECT_COUNT then
+                                loopEvents = {}
+                                startEscape20(moveDir)
+                            else
+                                recoveryMode = true
+                                recoveryStart = os.clock()
+                                spawnFailCount = 0
+                                if setStatus then setStatus(false, "Stuck! Trying to go to spawn...") end
+                                notifyStuck(treeHit and "Blocked by tree/house" or (obsHit and "Blocked by obstacle" or "Stuck on nothing"))
+                            end
                         end
                     else
                         tryJump()
                         currentWps = nil
                         lastPathTime = 0
                         if os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT then
-                            resetCharacterForRecovery(activeHrp, "Stuck while going to spawn")
-                            task.wait(1.0)
+                            local evCount = registerLoopEvent()
+                            if evCount >= LOOP_DETECT_COUNT then
+                                loopEvents = {}
+                                startEscape20(moveDir)
+                            else
+                                resetCharacterForRecovery(activeHrp, "Stuck while going to spawn")
+                                task.wait(1.0)
+                            end
                         end
                     end
                     stuckTime = os.clock() - 0.25
