@@ -1,4 +1,4 @@
-print("CaneRush v1.25 loaded")
+print("CaneRush v1.26 loaded")
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
@@ -7,7 +7,7 @@ local VIM = game:GetService("VirtualInputManager")
 local PPS = game:GetService("ProximityPromptService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.25"
+local VERSION = "1.26"
 local MIN_SPEED, MAX_SPEED, DEFAULT_SPEED = 16, 50, 35
 local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local STEP_DISTANCE, STEP_PAUSE, MAX_UP, GROUND_TIMEOUT = 10, 0.1, 25, 3
@@ -516,17 +516,24 @@ local function pressE()
 end
 
 local function invokeConns(sig, ...)
+    local args = table.pack(...)
     local gc = getGF("getconnections")
     if not gc then return end
     local ok, conns = pcall(gc, sig)
     if not ok or type(conns) ~= "table" then return end
     for _, c in ipairs(conns) do
         if type(c) == "function" then
-            pcall(c, ...)
+            pcall(c, table.unpack(args, 1, args.n))
         elseif type(c) == "table" then
             local fn = c.Function or c.func or c.callback
-            if type(fn) == "function" then pcall(fn, ...) end
-            if type(c.Fire) == "function" then pcall(function() c:Fire(...) end) end
+            if type(fn) == "function" then
+                pcall(fn, table.unpack(args, 1, args.n))
+            end
+            if type(c.Fire) == "function" then
+                pcall(function()
+                    c:Fire(table.unpack(args, 1, args.n))
+                end)
+            end
         end
     end
 end
@@ -700,7 +707,6 @@ local function findDialogueGui()
     return nil
 end
 
--- GUI
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
@@ -1060,7 +1066,6 @@ local function moveTo(hrp, target, id, isStar)
             hrp.Anchored = false
             task.wait(STEP_PAUSE)
             if closed or not loopActive(isStar, id) or not hrp.Parent then
-                -- continue outer while
             else
                 waitGround(hrp, id, isStar)
                 if not closed and loopActive(isStar, id) and hrp.Parent then
