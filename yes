@@ -1,4 +1,4 @@
-print("CaneRush v1.44 loaded")
+print("CaneRush v1.45 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.44"
+local VERSION = "1.45"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -16,6 +16,7 @@ local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local MAX_UP = 35
 local REACHED_DISTANCE = 3.5
 local DEPOSIT_WAIT = 1.2
+local FOR_SANTA_WAIT = 6.0
 local DEPOSIT_RESET_DISTANCE = 120
 
 local PATH_RECOMPUTE_INTERVAL = 5.0
@@ -63,6 +64,7 @@ local runId = 0
 local starRunning = false
 local starRunId = 0
 local autoShop = true
+local farmPresents = true
 local collected = {}
 local collectedCount = 0
 local collectedLights = {}
@@ -516,6 +518,39 @@ local function getPad(which)
     return nil
 end
 
+local function getSantaStage()
+    local map = getMap()
+    if not map then return nil end
+    return map:FindFirstChild("SantaStage")
+end
+
+local function getSantaStageCenter()
+    local stage = getSantaStage()
+    if not stage then return nil end
+    local center = nil
+    if stage:IsA("Model") then
+        local ok, cf, size = pcall(function() return stage:GetBoundingBox() end)
+        if ok and cf and size then
+            center = cf.Position
+        end
+    elseif stage:IsA("BasePart") then
+        center = stage.Position
+    end
+    if not center then
+        center = getPivotPos(stage)
+    end
+    -- Project to ground
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local excl = {}
+    if player.Character then table.insert(excl, player.Character) end
+    if pathVizFolder then table.insert(excl, pathVizFolder) end
+    params.FilterDescendantsInstances = excl
+    local res = workspace:Raycast(Vector3.new(center.X, center.Y + 25, center.Z), Vector3.new(0, -80, 0), params)
+    local gy = res and res.Position.Y or center.Y
+    return Vector3.new(center.X, gy, center.Z)
+end
+
 local function getShopPad()
     local map = getMap()
     if map then
@@ -756,7 +791,7 @@ local function getBackpackHudCount()
             local c, m = parseCount(t)
             if c and m and m > 0 then return c, m, true end
         end
-        if string.find(t, "santa's sack", 1, true) or string.find(t, "backpack", 1, true) or string.find(t, "for santa", 1, true) then
+        if string.find(t, "santa's sack", 1, true) or string.find(t, "backpack", 1, true) then
             local c, m = parseCount(t)
             if c and m and m > 0 then return c, m, fullText or (c >= m) end
             local p = l.Parent
@@ -780,12 +815,115 @@ local function getBackpackHudCount()
         local c, m = parseCount(l.Text)
         if c and m and m > 0 then
             local pos = l.AbsolutePosition
-            if pos.Y > vp.Y * 0.65 and pos.X > vp.X * 0.15 and pos.X < vp.X * 0.85 then
+            if pos.Y > vp.Y * 0.65 and pos.X > vp.X * 0.15 and pos.X < vp.X * 0.7 then
                 return c, m, fullText or (c >= m)
             end
         end
     end
     return nil, nil, fullText
+end
+
+-- ========== FOR SANTA HUD ==========
+local function isFilledDotGui(obj)
+    if not obj then return false end
+    if obj:IsA("Frame") or obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+        local c = obj.BackgroundColor3
+        if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+            c = obj.ImageColor3
+        end
+        local trans = obj.BackgroundTransparency
+        if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+            trans = obj.ImageTransparency
+        end
+        if trans < 0.7 then
+            -- pink/red fill
+            if c.R > 0.5 and (c.R - c.G > 0.12 or c.R - c.B > 0.08) then
+                return true
+            end
+        end
+    elseif obj:IsA("TextLabel") then
+        local txt = tostring(obj.Text or "")
+        if string.find(txt, "●", 1, true) or string.find(txt, "•", 1, true) or string.find(txt, "○", 1, true) then
+            local c = obj.TextColor3
+            if c.R > 0.5 and c.R > c.G + 0.12 then return true end
+        end
+    end
+    return false
+end
+
+local function isDotElement(obj)
+    if not obj or not isGuiTrulyVisible(obj) then return false end
+    if obj:IsA("TextLabel") then
+        local txt = tostring(obj.Text or "")
+        if string.find(txt, "●", 1, true) or string.find(txt, "•", 1, true) or string.find(txt, "○", 1, true) then
+            return true
+        end
+    end
+    if obj:IsA("Frame") or obj:IsA("ImageLabel") then
+        local ok, pos, size = pcall(function() return obj.AbsolutePosition, obj.AbsoluteSize end)
+        if not ok or not pos or not size then return false end
+        if size.X >= 5 and size.X <= 45 and size.Y >= 5 and size.Y <= 45 then
+            local ratio = math.max(size.X, size.Y) / math.max(1, math.min(size.X, size.Y))
+            if ratio <= 1.6 then return true end
+        end
+    end
+    return false
+end
+
+local function getForSantaHudCount()
+    local pg = player:FindFirstChild("PlayerGui")
+    if not pg then return 0, 0 end
+    local lbl = nil
+    for _, o in ipairs(pg:GetDescendants()) do
+        if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isInOurGui(o) and isGuiTrulyVisible(o) then
+            local t = string.lower(tostring(o.Text or ""))
+            if string.find(t, "for santa", 1, true) then
+                lbl = o
+                -- if same label has X / Y
+                local c, m = parseCount(t)
+                if c and m and m > 0 then return c, m end
+                break
+            end
+        end
+    end
+    if not lbl then return 0, 0 end
+
+    local lblY = lbl.AbsolutePosition.Y
+    local total, filled = 0, 0
+    local seen = {}
+    local root = lbl.Parent or lbl
+    for _ = 1, 3 do
+        if not root then break end
+        for _, d in ipairs(root:GetDescendants()) do
+            if not seen[d] and d ~= lbl and isDotElement(d) then
+                -- Avoid picking Star's lights HUD dots from far away vertically
+                local ok, pos = pcall(function() return d.AbsolutePosition end)
+                if ok and pos then
+                    if math.abs(pos.Y - lblY) <= 60 then
+                        seen[d] = true
+                        total = total + 1
+                        if isFilledDotGui(d) then
+                            filled = filled + 1
+                        end
+                    end
+                end
+            end
+        end
+        root = root.Parent
+    end
+    return filled, total
+end
+
+local function isForSantaFull()
+    local filled, total = getForSantaHudCount()
+    if total <= 0 then return false end
+    return filled >= total
+end
+
+local function isForSantaEmpty()
+    local filled, total = getForSantaHudCount()
+    if total <= 0 then return false end
+    return filled <= 0
 end
 
 local function isStarHudActive()
@@ -1085,7 +1223,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
     local steerUntil = 0
     local steerCooldownUntil = 0
 
-    -- loop detection
     local loopEvents = {}
     local function registerLoopEvent()
         local now = os.clock()
@@ -1190,7 +1327,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
         activeHum:MoveTo(steerTarget)
     end
 
-    -- LOOP ESCAPE: go 20 studs left or right
     local function startEscape20(moveDir)
         if not activeHum or not activeHum.Parent then return end
         local dir = moveDir
@@ -1778,14 +1914,14 @@ local function findAnyDialogueGui()
     return nil
 end
 
--- GUI
+-- GUI (height 356 with Farm Presents row)
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(300, 310)
+frame.Size = UDim2.fromOffset(300, 356)
 frame.AnchorPoint = Vector2.new(0.5, 0.5)
 frame.Position = UDim2.new(0.5, 0, 0.5, 0)
 frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
@@ -1855,7 +1991,7 @@ infoLbl.BackgroundTransparency = 1
 infoLbl.TextColor3 = Color3.new(1, 1, 1)
 infoLbl.TextScaled = true
 infoLbl.Font = Enum.Font.Gotham
-infoLbl.Text = "Backpack: 0/0"
+infoLbl.Text = "Backpack: 0/0  Santa: 0/0"
 infoLbl.Parent = frame
 
 statusLbl = Instance.new("TextLabel")
@@ -1932,9 +2068,30 @@ shopBtn.Font = Enum.Font.GothamBold
 shopBtn.Text = "On"
 shopBtn.Parent = frame
 
+local presentsLbl = Instance.new("TextLabel")
+presentsLbl.Size = UDim2.new(0.5, 0, 0, 28)
+presentsLbl.Position = UDim2.new(0.05, 0, 0, 260)
+presentsLbl.BackgroundTransparency = 1
+presentsLbl.TextColor3 = Color3.new(1, 1, 1)
+presentsLbl.TextScaled = true
+presentsLbl.TextXAlignment = Enum.TextXAlignment.Left
+presentsLbl.Font = Enum.Font.Gotham
+presentsLbl.Text = "Farm Presents:"
+presentsLbl.Parent = frame
+
+local presentsBtn = Instance.new("TextButton")
+presentsBtn.Size = UDim2.new(0.4, 0, 0, 28)
+presentsBtn.Position = UDim2.new(0.55, 0, 0, 260)
+presentsBtn.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+presentsBtn.TextColor3 = Color3.new(1, 1, 1)
+presentsBtn.TextScaled = true
+presentsBtn.Font = Enum.Font.GothamBold
+presentsBtn.Text = "On"
+presentsBtn.Parent = frame
+
 starBtn = Instance.new("TextButton")
 starBtn.Size = UDim2.new(0.9, 0, 0, 36)
-starBtn.Position = UDim2.new(0.05, 0, 0, 262)
+starBtn.Position = UDim2.new(0.05, 0, 0, 296)
 starBtn.BackgroundColor3 = Color3.fromRGB(150, 90, 30)
 starBtn.TextColor3 = Color3.new(1, 1, 1)
 starBtn.TextScaled = true
@@ -1945,11 +2102,10 @@ starBtn.Parent = frame
 updateInfo = function()
     if infoLbl then
         local ok, bpc, bpm = pcall(getBackpackHudCount)
-        if ok and bpc and bpm then
-            infoLbl.Text = "Backpack: " .. bpc .. "/" .. bpm
-        else
-            infoLbl.Text = "Canes: " .. collectedCount .. "/" .. maxCanes
-        end
+        local ok2, fsFilled, fsTotal = pcall(getForSantaHudCount)
+        local bpTxt = (ok and bpc and bpm) and (bpc .. "/" .. bpm) or (collectedCount .. "/" .. maxCanes)
+        local fsTxt = (ok2 and fsTotal and fsTotal > 0) and (tostring(fsFilled) .. "/" .. tostring(fsTotal)) or "0/0"
+        infoLbl.Text = "Backpack: " .. bpTxt .. "  Santa: " .. fsTxt
     end
 end
 
@@ -1997,6 +2153,14 @@ addConn(shopBtn.MouseButton1Click:Connect(function()
     else shopBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50) end
 end))
 
+addConn(presentsBtn.MouseButton1Click:Connect(function()
+    farmPresents = not farmPresents
+    presentsBtn.Text = farmPresents and "On" or "Off"
+    if farmPresents then presentsBtn.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
+    else presentsBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50) end
+    setStatus(true, "Farm Presents: " .. (farmPresents and "On" or "Off"))
+end))
+
 local dragFrame = false
 local dragStart = Vector2.new()
 local dragCenter = Vector2.new()
@@ -2033,6 +2197,49 @@ addConn(UIS.InputEnded:Connect(function(i)
         dragFrame = false
     end
 end))
+
+-- FOR SANTA DELIVERY: go to middle of SantaStage until For Santa is 0/5
+local function doForSantaDelivery(hrp, id)
+    local center = getSantaStageCenter()
+    if not center then
+        setStatus(false, "SantaStage not found")
+        return false
+    end
+    setStatus(true, "Walking to middle of SantaStage to deliver presents...")
+    local wr = walkTo(hrp, Vector3.new(center.X, hrp.Position.Y, center.Z), id, false, 2.5)
+    if wr == "stopped" then return false end
+    if wr == "dead" then return false end
+
+    setStatus(true, "Delivering For Santa presents...")
+    local started = os.clock()
+    local stage = getSantaStage()
+    while os.clock() - started < FOR_SANTA_WAIT do
+        if closed or runId ~= id or not running then return false end
+        local filled, total = getForSantaHudCount()
+        if total > 0 and filled <= 0 then
+            setStatus(true, "Presents delivered! (0/" .. total .. ")")
+            return true
+        end
+        -- Trigger any prompt on SantaStage in case delivery requires it
+        if stage then
+            local prompt = stage:FindFirstChildOfClass("ProximityPrompt")
+            if not prompt then
+                for _, d in ipairs(stage:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") then prompt = d break end
+                end
+            end
+            if prompt then triggerPrompt(stage, prompt) end
+        end
+        task.wait(0.25)
+    end
+    -- Even if timeout, if count went down we're good
+    local filled2, total2 = getForSantaHudCount()
+    if total2 > 0 and filled2 < total2 then
+        setStatus(true, "Presents delivered! (" .. filled2 .. "/" .. total2 .. ")")
+        return true
+    end
+    return false
+end
 
 -- LIZZY NPC TRIP
 local function doLizzyTrip(hrp, id)
@@ -2658,18 +2865,20 @@ local function runLoop(id)
         local depPos, depName = resolveDeposit()
         local distToDep = depPos and (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(depPos.X, 0, depPos.Z)).Magnitude or 0
 
-        local isFull = (bpCur ~= nil and bpMax ~= nil and bpMax > 0 and bpCur >= bpMax)
+        local isBackpackFull = (bpCur ~= nil and bpMax ~= nil and bpMax > 0 and bpCur >= bpMax)
             or bpFullText
             or (collectedCount >= maxCanes)
 
-        if isFull and depPos and distToDep > DEPOSIT_RESET_DISTANCE then
-            setStatus(true, "Full & far from " .. depName .. " - resetting path...")
+        local forSantaFull = farmPresents and isForSantaFull()
+
+        if isBackpackFull and depPos and distToDep > DEPOSIT_RESET_DISTANCE then
+            setStatus(true, "Backpack full & far from " .. depName .. " - resetting path...")
             resetFarmState()
         end
 
         local best = nil
         local bd = math.huge
-        if not isFull and collectedCount < maxCanes then
+        if not isBackpackFull and not forSantaFull and collectedCount < maxCanes then
             for _, p in ipairs(getPickups()) do
                 if not collected[p] and p:IsDescendantOf(workspace) then
                     local pos = getPivotPos(p)
@@ -2684,9 +2893,9 @@ local function runLoop(id)
             end
         end
 
-        local needDep = isFull or (not best and collectedCount > 0)
+        local needDeposit = isBackpackFull or (not best and collectedCount > 0 and not forSantaFull)
 
-        if needDep then
+        if needDeposit then
             setStatus(true, "Backpack full! Walking to " .. depName .. "...")
             local lastName = depName
             local getter = function()
@@ -2711,6 +2920,18 @@ local function runLoop(id)
             if autoShop then
                 doShopTrip(hrp, id)
                 if closed or runId ~= id or not running then break end
+            end
+        elseif forSantaFull then
+            setStatus(true, "For Santa full! Delivering presents...")
+            local okDeliver = doForSantaDelivery(hrp, id)
+            if closed or runId ~= id or not running then break end
+            if okDeliver then
+                setStatus(true, "Presents delivered! Continuing farm...")
+                table.clear(collected)
+                noTargetRetries = 0
+                updateInfo()
+            else
+                setStatus(false, "Presents delivery didn't finish - continuing")
             end
         elseif not best then
             setStatus(true, "No pickups found - re-scanning...")
