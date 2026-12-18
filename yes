@@ -1,4 +1,4 @@
-print("CaneRush v1.31 loaded")
+print("CaneRush v1.32 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,9 +8,8 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.31"
+local VERSION = "1.32"
 
--- >>> PUT YOUR DISCORD WEBHOOK URL HERE <<<
 local WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
 
 local MIN_SPEED, MAX_SPEED, DEFAULT_SPEED = 16, 50, 30
@@ -86,7 +85,7 @@ local function sendWebhook(title, desc, color)
     if not WEBHOOK_URL or WEBHOOK_URL == "" or string.find(WEBHOOK_URL, "YOUR_WEBHOOK", 1, true) then return end
     local ok, body = pcall(function()
         return HttpService:JSONEncode({
-            username = "CaneCaneRush Logger",
+            username = "CaneRush Logger",
             embeds = {{
                 title = tostring(title),
                 description = tostring(desc),
@@ -143,6 +142,40 @@ pcall(function() KEY_E = Enum.KeyCode.E end)
 local function isInOurGui(obj)
     if not screenGui or not obj then return false end
     return obj == screenGui or obj:IsDescendantOf(screenGui)
+end
+
+-- Visibility checks (fixes hidden HUD false positives)
+local function isOnScreen(obj)
+    if not obj then return false end
+    local ok, pos, size = pcall(function()
+        return obj.AbsolutePosition, obj.AbsoluteSize
+    end)
+    if not ok or not pos or not size then return false end
+    if size.X <= 0 or size.Y <= 0 then return false end
+    local cam = workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    if pos.X + size.X < -100 or pos.Y + size.Y < -100 then return false end
+    if pos.X > vp.X + 100 or pos.Y > vp.Y + 100 then return false end
+    return true
+end
+
+local function isGuiTrulyVisible(obj)
+    if not obj then return false end
+    local cur = obj
+    local depth = 0
+    while cur and cur ~= game and depth < 30 do
+        if cur:IsA("ScreenGui") or cur:IsA("LayerCollector") then
+            if not cur.Enabled then return false end
+        elseif cur:IsA("GuiObject") then
+            if not cur.Visible then return false end
+            if cur:IsA("TextLabel") or cur:IsA("TextButton") or cur:IsA("TextBox") then
+                if cur.TextTransparency and cur.TextTransparency >= 0.99 then return false end
+            end
+        end
+        cur = cur.Parent
+        depth = depth + 1
+    end
+    return isOnScreen(obj)
 end
 
 -- Completion file
@@ -293,7 +326,6 @@ local function resolveDeposit()
     return FALLBACK_DEPOSIT_POS, "Fallback", nil
 end
 
--- HUD parsing
 local function parseCount(t)
     if not t then return nil, nil end
     local a, b = tostring(t):match("(%d+)%s*/%s*(%d+)")
@@ -306,27 +338,31 @@ local function getStarHudCount()
     if not pg then return nil, nil end
     local labels = {}
     for _, o in ipairs(pg:GetDescendants()) do
-        if (o:IsA("TextLabel") or o:IsA("TextButton")) and o.Visible and not isInOurGui(o) then
-            table.insert(labels, o)
+        if (o:IsA("TextLabel") or o:IsA("TextButton")) and not isInOurGui(o) then
+            if isGuiTrulyVisible(o) then
+                table.insert(labels, o)
+            end
         end
     end
+    -- 1. Same label has X/Y and Star/Light/Return keyword
     for _, l in ipairs(labels) do
         local t = string.lower(tostring(l.Text or ""))
         local c, m = parseCount(t)
-        if c and m and (string.find(t, "star", 1, true) or string.find(t, "return", 1, true) or string.find(t, "light", 1, true)) then
+        if c and m and m > 0 and (string.find(t, "star", 1, true) or string.find(t, "return", 1, true) or string.find(t, "light", 1, true)) then
             return c, m
         end
     end
+    -- 2. Label says Return to Star / Star's lights -> find visible X / 100 nearby
     for _, l in ipairs(labels) do
         local t = string.lower(tostring(l.Text or ""))
-        if string.find(t, "return to star", 1, true) or string.find(t, "star's lights", 1, true) or string.find(t, "stars lights", 1, true) then
+        if string.find(t, "return to star", 1, true) or string.find(t, "star's lights", 1, true) or string.find(t, "stars lights", 1, true) or string.find(t, "star's light", 1, true) then
             local p = l.Parent
             for _ = 1, 4 do
                 if not p then break end
                 for _, d in ipairs(p:GetDescendants()) do
-                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text and not isInOurGui(d) then
+                    if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text and not isInOurGui(d) and isGuiTrulyVisible(d) then
                         local c, m = parseCount(d.Text)
-                        if c and m then return c, m end
+                        if c and m and m > 0 then return c, m end
                     end
                 end
                 p = p.Parent
@@ -397,7 +433,6 @@ local function isPresent(o)
             end
         end
     end
-    -- Gift-colored Model without PointLight
     if o:IsA("Model") and not hasLight(o) then
         local parts, gift = 0, 0
         for _, p in ipairs(o:GetDescendants()) do
@@ -429,7 +464,7 @@ local function clearLightCache()
     lastLightContainer = nil
 end
 
--- Star lights: ONLY when HUD active, ONLY direct Workspace (not ChristmasMap)
+-- Star lights ONLY when visible Star HUD active, ONLY direct Workspace
 local function getStarLights()
     local list = {}
     local seen = {}
@@ -438,7 +473,6 @@ local function getStarLights()
         return list
     end
     local cHud, mHud = getStarHudCount()
-    -- No Star HUD => quest not active/started => do NOT hunt lights/presents
     if not cHud or not mHud or mHud <= 0 then
         clearLightCache()
         return list
@@ -458,7 +492,6 @@ local function getStarLights()
         table.insert(list, o)
     end
 
-    -- 1. Direct Workspace children only (skip ChristmasMap/Terrain/Camera)
     for _, o in ipairs(workspace:GetChildren()) do
         if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character then
             if (o:IsA("BasePart") or o:IsA("Model")) and not isPresent(o) then
@@ -473,7 +506,6 @@ local function getStarLights()
     end
     if #list > 0 then return list end
 
-    -- 2. UUID folder directly in Workspace containing light parts
     local bestFolder, bestScore = nil, -1
     for _, o in ipairs(workspace:GetChildren()) do
         if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character then
@@ -502,7 +534,6 @@ local function getStarLights()
             if hasLight(c) and not isPresent(c) then add(c) end
         end
         if #list > 0 then return list end
-        -- if no child had PointLight individually, add children
         for _, c in ipairs(childrenOf(bestFolder)) do add(c) end
     end
     return list
@@ -517,20 +548,13 @@ local function countLights()
         clearLightCache()
         return 0
     end
-    local c, m = getStarHudCount()
     local actual = 0
     for _, l in ipairs(getStarLights()) do
         if l:IsDescendantOf(workspace) and not collectedLights[l] then actual = actual + 1 end
     end
-    if c and m and m > 0 then
-        local rem = math.max(m - c, 0)
-        if actual > 0 then return actual end
-        return rem
-    end
     return actual
 end
 
--- Pickups/canes: only Workspace direct UUID folders/parts, not ChristmasMap
 local function getPickups()
     local list = {}
     local seen = {}
@@ -543,7 +567,7 @@ local function getPickups()
         if o == workspace.Terrain or o == map or o == workspace.CurrentCamera then return end
         if lightsActive and knownLightObjects[o] then return end
         if lastLightContainer and (o == lastLightContainer or o:IsDescendantOf(lastLightContainer)) then return end
-        if hasLight(o) then return end -- don't treat lights as pickups
+        if hasLight(o) then return end
         local n = string.lower(o.Name)
         if string.find(n, "starcabin", 1, true) or n == "star" or string.find(n, "pad", 1, true) or string.find(n, "shop", 1, true)
             or string.find(n, "santa", 1, true) or string.find(n, "northpole", 1, true) or string.find(n, "deposit", 1, true) then
@@ -586,7 +610,6 @@ local function loopActive(isStar, id)
     return running and runId == id
 end
 
--- Continuous walking with PathfindingService
 local function walkTo(hrp, targetOrGetter, id, isStar)
     local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
     if not hum then return "dead" end
@@ -652,9 +675,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             local d = (hrp.Position - wpos).Magnitude
             if d <= 2.5 then
                 wpIndex = wpIndex + 1
-                if not currentWps[wpIndex] then
-                    currentWps = nil
-                end
+                if not currentWps[wpIndex] then currentWps = nil end
             end
         else
             hum:MoveTo(targetPos)
@@ -1244,12 +1265,10 @@ local function doStarTrip(hrp, id)
     while el < DIALOGUE_TIMEOUT do
         if closed or starRunId ~= id or not starRunning then return "failed" end
         local cN, mN = getStarHudCount()
-        -- Quest started directly without dialogue (HUD appeared when no HUD before)
         if not hadHudBefore and cN ~= nil and mN ~= nil and mN > 0 then
             questStartedDirect = true
             break
         end
-        -- Turn-in completed (HUD disappeared or changed from 100/100)
         if completeBefore then
             if cN == nil or (mN and cN < mN) or cN ~= bCur then
                 return "completed"
@@ -1322,9 +1341,7 @@ local function doStarTrip(hrp, id)
         if cN == nil or (mN and cN < mN) or cN ~= bCur then return "completed" end
         if clicks > 0 then return "accepted" end
     else
-        if cN ~= nil and mN ~= nil and mN > 0 then
-            return "accepted"
-        end
+        if cN ~= nil and mN ~= nil and mN > 0 then return "accepted" end
         if clicks > 0 then return "accepted" end
     end
     return "failed"
@@ -1335,7 +1352,8 @@ local function collectStarLights(hrp, id)
     local lastMilestone = 0
     while starRunning and starRunId == id and not closed do
         local cH, mH = getStarHudCount()
-        if cH and mH and mH > 0 and cH >= mH then break end
+        if not cH or not mH or mH <= 0 then break end
+        if cH >= mH then break end
         local lights = getStarLights()
         local best = nil
         local bd = math.huge
@@ -1363,7 +1381,6 @@ local function collectStarLights(hrp, id)
         if not best:IsDescendantOf(workspace) or lightAttempts[best] >= LIGHT_MAX_RETRIES then
             collectedLights[best] = true
         end
-        -- Progress webhook every 25 lights
         local cNow, mNow = getStarHudCount()
         if cNow and mNow and mNow > 0 then
             local milestone = math.floor(cNow / 25) * 25
@@ -1536,38 +1553,35 @@ local function starLoop(id)
             setStatus(false, "Character not ready")
             break
         end
+
         local curHud, maxHud = getStarHudCount()
         local hudActive = curHud ~= nil and maxHud ~= nil and maxHud > 0
         local hudComplete = hudActive and curHud >= maxHud
 
         if hudActive and not hudComplete then
-            local uncollected = countLights()
-            if uncollected > 0 then
+            local lights = getStarLights()
+            if #lights > 0 then
                 setStatus(true, "Collecting Star's lights (" .. curHud .. "/" .. maxHud .. ")...")
                 collectStarLights(hrp, id)
                 if closed or starRunId ~= id or not starRunning then break end
                 continue
             else
-                setStatus(true, "No lights visible yet - waiting...")
+                setStatus(true, "Waiting for Star lights...")
                 local waited = 0
-                local found = false
                 while waited < 3.0 do
                     if closed or starRunId ~= id or not starRunning then break end
-                    task.wait(0.5)
-                    waited = waited + 0.5
-                    if countLights() > 0 then
-                        found = true
-                        break
-                    end
+                    task.wait(0.4)
+                    waited = waited + 0.4
+                    if #getStarLights() > 0 then break end
                 end
-                if found then continue end
-                setStatus(true, "No Star lights left (" .. curHud .. "/" .. maxHud .. ") - going to Star...")
+                if closed or starRunId ~= id or not starRunning then break end
+                if #getStarLights() > 0 then continue end
+                setStatus(true, "No lights visible - going to Star...")
             end
         elseif hudComplete then
             setStatus(true, "100/100 lights - returning to Star to turn in...")
         else
-            -- No HUD: quest not started -> must go to Star giver first
-            setStatus(true, "No Star quest HUD - going to Star to get quest...")
+            setStatus(true, "No Star HUD - going to Star to get quest...")
         end
 
         local comp = false
@@ -1592,7 +1606,7 @@ local function starLoop(id)
                 end
                 task.wait(0.7)
                 local cA, mA = getStarHudCount()
-                if countLights() > 0 or (cA and mA and cA < mA) then
+                if countLights() > 0 or (cA and mA and mA > 0 and cA < mA) then
                     lightsNew = true
                     break
                 end
@@ -1611,7 +1625,22 @@ local function starLoop(id)
             break
         end
 
-        if lightsNew or accepted then
+        if lightsNew then
+            table.clear(collectedLights)
+            table.clear(lightAttempts)
+            clearLightCache()
+            continue
+        end
+
+        if accepted then
+            local waited = 0
+            while waited < 3.0 do
+                if closed or starRunId ~= id or not starRunning then break end
+                local cA, mA = getStarHudCount()
+                if (cA and mA and mA > 0) or countLights() > 0 then break end
+                task.wait(0.25)
+                waited = waited + 0.25
+            end
             table.clear(collectedLights)
             table.clear(lightAttempts)
             clearLightCache()
@@ -1789,5 +1818,4 @@ end))
 
 updateInfo()
 
--- Send loaded webhook once
 sendWebhook("✅ Script Loaded", "CaneRush v" .. VERSION .. " loaded for player **" .. player.Name .. "**", 3066993)
