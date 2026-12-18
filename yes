@@ -6,7 +6,7 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.14"
+local VERSION = "1.15"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
@@ -25,6 +25,9 @@ local STAR_FRONT_DISTANCE = 3
 local DIALOGUE_TIMEOUT = 8
 local DIALOGUE_MAX_CLICKS = 8
 local PROMPT_RETRY_INTERVAL = 0.5
+local STAR_MAX_ATTEMPTS = 3
+local STAR_ATTEMPT_PAUSE = 0.8
+local QUEST_LIGHTS_REQUIRED = 100
 
 local SHOP_OPEN_TIMEOUT = 3
 local SHOP_BUY_DELAY = 0.2
@@ -34,6 +37,7 @@ local SHOP_MAX_TIME = 60
 local SHOP_MAX_CLICKS = 200
 
 local FALLBACK_DEPOSIT_POS = Vector3.new(-42, 0.35, 0)
+local QUEST_FILE = "CaneRush_StarQuestCompleted.txt"
 
 local padOptions = { "santa", "north" }
 local padLabels = { santa = "Santa Pad", north = "North Pole" }
@@ -64,7 +68,7 @@ local function addConn(conn)
 end
 
 --========================================================
--- Executor / PC spoof helpers
+-- Executor helpers
 --========================================================
 local function getGlobalFunction(name)
 	local ok, fn = pcall(function()
@@ -79,6 +83,76 @@ local function getGlobalFunction(name)
 	return nil
 end
 
+--========================================================
+-- Completion file (phone/PC via executor writefile/readfile/isfile)
+--========================================================
+local function readCompletedAccounts()
+	local isfileFn = getGlobalFunction("isfile")
+	local readfileFn = getGlobalFunction("readfile")
+	if not isfileFn or not readfileFn then return {} end
+
+	local ok, exists = pcall(isfileFn, QUEST_FILE)
+	if not ok or not exists then return {} end
+
+	local ok2, content = pcall(readfileFn, QUEST_FILE)
+	if not ok2 or type(content) ~= "string" then return {} end
+
+	local set = {}
+	for line in content:gmatch("[^\r\n]+") do
+		local trimmed = line:match("^%s*(.-)%s*$")
+		if trimmed and #trimmed > 0 then
+			set[trimmed] = true
+		end
+	end
+	return set
+end
+
+local function isAccountMarkedComplete()
+	local set = readCompletedAccounts()
+	return set[player.Name] == true
+end
+
+local function markAccountComplete()
+	local writefileFn = getGlobalFunction("writefile")
+	local appendfileFn = getGlobalFunction("appendfile")
+
+	if not writefileFn and not appendfileFn then
+		setStatus(false, "Executor missing writefile/appendfile")
+		return false
+	end
+
+	local set = readCompletedAccounts()
+	if set[player.Name] then
+		return true
+	end
+	set[player.Name] = true
+
+	local lines = {}
+	for name in pairs(set) do
+		table.insert(lines, name)
+	end
+	table.sort(lines)
+	local content = table.concat(lines, "\n")
+
+	local ok = false
+	if writefileFn then
+		ok = pcall(writefileFn, QUEST_FILE, content)
+	end
+	if not ok and appendfileFn then
+		ok = pcall(appendfileFn, QUEST_FILE, "\n" .. player.Name)
+	end
+
+	if ok then
+		setStatus(true, "Star Quest completed! Saved for " .. player.Name)
+		return true
+	end
+	setStatus(false, "Failed to save Star Quest file")
+	return false
+end
+
+--========================================================
+-- PC spoof
+--========================================================
 local function getCurrentNamecallMethod()
 	local ok, m = pcall(function() return getnamecallmethod() end)
 	if ok and m then return m end
@@ -374,7 +448,6 @@ local function getStarLightsList()
 			if obj:IsA("BasePart") or obj:IsA("Model") then
 				local n = string.lower(obj.Name)
 				if string.find(n, "starlight", 1, true) or string.find(n, "star_light", 1, true) or string.find(n, "star light", 1, true) then
-					-- avoid double-adding children of a StarLight model
 					local parentIsLight = obj.Parent and string.find(string.lower(obj.Parent.Name), "starlight", 1, true)
 					if not parentIsLight and not seen[obj] then
 						seen[obj] = true
@@ -387,31 +460,14 @@ local function getStarLightsList()
 	return list
 end
 
-local function isStarQuestActive()
-	-- 1. Any StarLight in workspace means quest is active
-	if #getStarLightsList() > 0 then
-		return true
-	end
-
-	-- 2. Any visible HUD on screen mentioning StarLight / Star Lights
-	local pg = player:FindFirstChild("PlayerGui")
-	if pg then
-		for _, obj in ipairs(pg:GetDescendants()) do
-			if obj:IsA("GuiObject") and obj.Visible then
-				local text = ""
-				if obj:IsA("TextLabel") or obj:IsA("TextButton") then
-					text = string.lower(tostring(obj.Text or ""))
-				end
-				local name = string.lower(tostring(obj.Name or ""))
-				local combined = name .. " " .. text
-				if string.find(combined, "starlight", 1, true)
-					or (string.find(combined, "star", 1, true) and string.find(combined, "light", 1, true)) then
-					return true
-				end
-			end
+local function countUncollectedLights()
+	local n = 0
+	for _, light in ipairs(getStarLightsList()) do
+		if light:IsDescendantOf(workspace) and not collectedLights[light] then
+			n += 1
 		end
 	end
-	return false
+	return n
 end
 
 --========================================================
@@ -480,7 +536,6 @@ local function isNegativeButtonText(text)
 	return false
 end
 
--- Finds the best affirmative button in dialogue / quest UI (including new extra button)
 local function findDialogueActionButton()
 	local pg = player:FindFirstChild("PlayerGui")
 	if not pg then return nil end
@@ -502,7 +557,6 @@ local function findDialogueActionButton()
 				if string.find(combined, "next", 1, true) or string.find(combined, "continue", 1, true) then score = math.max(score, 8) end
 				if string.find(combined, "start", 1, true) or string.find(combined, "begin", 1, true) then score = math.max(score, 7) end
 
-				-- Prefer greenish affirmative buttons over red negative ones
 				local bg = obj.BackgroundColor3
 				if bg.G > bg.R and bg.G > bg.B then
 					score += 3
@@ -599,7 +653,6 @@ local function triggerPromptObject(target)
 		hold = math.max(tonumber(prompt.HoldDuration) or 0, 0.1)
 	end
 
-	-- PC E press
 	pressE(hold)
 	task.wait(0.1)
 
@@ -633,7 +686,6 @@ local function triggerPromptObject(target)
 			return true
 		end
 	end
-
 	return false
 end
 
@@ -869,7 +921,6 @@ frame.BorderSizePixel = 0
 frame.Active = true
 frame.Parent = screenGui
 
--- One on-screen button that toggles the GUI visibility
 local toggleGuiButton = Instance.new("TextButton")
 toggleGuiButton.Size = UDim2.fromOffset(120, 40)
 toggleGuiButton.AnchorPoint = Vector2.new(0, 0.5)
@@ -1402,9 +1453,8 @@ doStarQuestTrip = function(hrp, myId)
 	return false
 end
 
--- Collect StarLights one by one
 collectStarLights = function(hrp, myId)
-	setStatus(true, "Looking for StarLights...")
+	setStatus(true, "Collecting StarLights...")
 	local started = os.clock()
 	local collectedCountLights = 0
 
@@ -1436,15 +1486,11 @@ collectStarLights = function(hrp, myId)
 		end
 
 		task.wait(0.25)
-		if hrp.Parent then
-			hrp.Anchored = false
-		end
+		if hrp.Parent then hrp.Anchored = false end
 
-		-- Try prompt / click / E
 		triggerPromptObject(best)
 		task.wait(0.35)
 
-		-- If light still exists, try activatePromptOnObject as backup
 		if best:IsDescendantOf(workspace) then
 			activatePromptOnObject(best)
 			task.wait(0.25)
@@ -1453,8 +1499,7 @@ collectStarLights = function(hrp, myId)
 		collectedLights[best] = true
 		collectedCountLights += 1
 
-		-- If the light disappeared, great; either way continue
-		if os.clock() - started > 120 then
+		if os.clock() - started > 240 then
 			setStatus(true, "StarLight loop timeout")
 			break
 		end
@@ -1559,9 +1604,16 @@ local function doShopTrip(hrp, myId)
 end
 
 --========================================================
--- Star Quest loop
+-- Star Quest loop (v1.15 full cycle)
 --========================================================
 local function starFarmLoop(myId)
+	-- 1. If this account already completed -> just tell the user
+	if isAccountMarkedComplete() then
+		setStatus(true, "You have completed the Star Quest!")
+		setStarRunning(false)
+		return
+	end
+
 	while starRunning and starRunId == myId and not closed do
 		local character = player.Character
 		local hrp = character and character:FindFirstChild("HumanoidRootPart")
@@ -1571,26 +1623,68 @@ local function starFarmLoop(myId)
 			break
 		end
 
-		if isStarQuestActive() then
-			setStatus(true, "Star quest active - collecting StarLights...")
+		-- 2. Collect any currently uncollected StarLights first
+		local uncollected = countUncollectedLights()
+		if uncollected > 0 then
+			setStatus(true, "Found " .. uncollected .. " StarLights - collecting...")
 			collectStarLights(hrp, myId)
-			break
-		end
-
-		local ok = doStarQuestTrip(hrp, myId)
-		if closed or starRunId ~= myId or not starRunning then
-			break
-		end
-
-		if ok then
-			setStatus(true, "Star quest accepted! Starting StarLights...")
-			task.wait(0.5)
-			collectStarLights(hrp, myId)
-			break
+			if closed or starRunId ~= myId or not starRunning then break end
 		else
-			task.wait(1)
-			break
+			setStatus(true, "No StarLights left - going to Star giver...")
 		end
+
+		-- 3. Go to Star quest giver and do the same interaction as before.
+		--    Retry up to 3 times if Yes is confirmed but no lights appear.
+		local confirmedYes = false
+		local lightsAppeared = false
+
+		for attempt = 1, STAR_MAX_ATTEMPTS do
+			if closed or starRunId ~= myId or not starRunning then break end
+
+			setStatus(true, "Star interaction (attempt " .. attempt .. "/" .. STAR_MAX_ATTEMPTS .. ")...")
+			local ok = doStarQuestTrip(hrp, myId)
+			if closed or starRunId ~= myId or not starRunning then break end
+
+			if ok then
+				confirmedYes = true
+				task.wait(0.6)
+
+				local newUncollected = countUncollectedLights()
+				if newUncollected > 0 then
+					lightsAppeared = true
+					setStatus(true, "StarLights appeared! (" .. newUncollected .. "/" .. QUEST_LIGHTS_REQUIRED .. ") - collecting...")
+					collectStarLights(hrp, myId)
+					if closed or starRunId ~= myId or not starRunning then break end
+					break -- exit attempts loop; outer loop will check & talk to Star again
+				else
+					setStatus(false, "Yes confirmed but 0/" .. QUEST_LIGHTS_REQUIRED .. " StarLights found (" .. attempt .. "/" .. STAR_MAX_ATTEMPTS .. ")")
+				end
+			else
+				setStatus(false, "Star interaction failed (" .. attempt .. "/" .. STAR_MAX_ATTEMPTS .. ")")
+			end
+
+			task.wait(STAR_ATTEMPT_PAUSE)
+		end
+
+		if closed or starRunId ~= myId or not starRunning then break end
+
+		if lightsAppeared then
+			-- Collected new lights; go around again -> no lights left -> Star giver again
+			continue
+		end
+
+		if confirmedYes then
+			-- 3 attempts with Yes confirmed and no lights -> mark complete
+			setStatus(true, "No StarLights after " .. STAR_MAX_ATTEMPTS .. " confirmed Yes - marking Star Quest complete!")
+			markAccountComplete()
+			setStarRunning(false)
+			return
+		end
+
+		-- Interaction never confirmed Yes -> stop without marking
+		setStatus(false, "Star quest could not be accepted")
+		setStarRunning(false)
+		return
 	end
 
 	if starRunId == myId and not closed then
@@ -1718,7 +1812,6 @@ addConn(starFarmButton.MouseButton1Click:Connect(function()
 			setRunning(false)
 			stopTween()
 		end
-		table.clear(collectedLights)
 		starRunId += 1
 		setStarRunning(true)
 		setStatus(true, "Starting Star Quest...")
@@ -1726,7 +1819,6 @@ addConn(starFarmButton.MouseButton1Click:Connect(function()
 	end
 end))
 
--- Full close via X
 local function closeGui()
 	if closed then return end
 	closed = true
