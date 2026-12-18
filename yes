@@ -6,14 +6,14 @@ local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.18"
+local VERSION = "1.19"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
 local MAX_CANES_LIMIT = 400
 local STEP_DISTANCE = 10
 local STEP_PAUSE = 0.1
-local MAX_UP = 10
+local MAX_UP = 20
 local GROUND_TIMEOUT = 3
 local DEPOSIT_WAIT = 1.0
 local REACHED_DISTANCE = 0.5
@@ -23,7 +23,7 @@ local SHOP_HOVER = Vector3.new(0, 3, 0)
 
 local STAR_FRONT_DISTANCE = 3
 local DIALOGUE_TIMEOUT = 8
-local DIALOGUE_TIMEOUT_COMPLETE = 3
+local DIALOGUE_TIMEOUT_COMPLETE = 4
 local DIALOGUE_MAX_CLICKS = 8
 local PROMPT_RETRY_INTERVAL = 0.5
 local STAR_MAX_ATTEMPTS = 3
@@ -65,6 +65,11 @@ local pcSpoofed = false
 local collectedLights = {}
 local lightAttempts = {}
 local lastLightContainer = nil
+local knownLightObjects = {}
+
+local screenGui -- forward declaration
+local doStarQuestTrip -- forward declaration
+local collectStarLights -- forward declaration
 
 local function addConn(conn)
 	table.insert(connections, conn)
@@ -85,6 +90,11 @@ local function getGlobalFunction(name)
 		if ok2 and type(fn2) == "function" then return fn2 end
 	end
 	return nil
+end
+
+local function isInOurGui(obj)
+	if not screenGui or not obj then return false end
+	return obj == screenGui or obj:IsDescendantOf(screenGui)
 end
 
 --========================================================
@@ -276,10 +286,30 @@ local function getStarNpc()
 		if direct then return direct end
 	end
 
+	local directCabin = workspace:FindFirstChild("StarCabin")
+	if directCabin then
+		local star = directCabin:FindFirstChild("Star")
+		if star then return star end
+	end
+
 	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("Model") and string.lower(obj.Name) == "starcabin" then
-			local star = obj:FindFirstChild("Star")
-			if star then return star end
+		if obj:IsA("Model") then
+			local n = string.lower(obj.Name)
+			if n == "starcabin" then
+				local star = obj:FindFirstChild("Star")
+				if star then return star end
+			elseif n == "star" then
+				local hasPrompt = false
+				for _, d in ipairs(obj:GetDescendants()) do
+					if d:IsA("ProximityPrompt") and (string.lower(d.Name) == "starprompt" or string.find(string.lower(d.Name), "star", 1, true)) then
+						hasPrompt = true
+						break
+					end
+				end
+				if hasPrompt or obj:FindFirstChild("Label") then
+					return obj
+				end
+			end
 		end
 	end
 	return nil
@@ -410,7 +440,7 @@ local function resolveDepositTarget()
 end
 
 --========================================================
--- UUID / Star's lights HUD / Present detection helpers
+-- HUD / UUID / Present helpers
 --========================================================
 local function parseCountText(text)
 	if not text then return nil end
@@ -422,52 +452,62 @@ local function parseCountText(text)
 	return nil
 end
 
+-- Reads both "Star's lights 85 / 100" and "Return to Star! 100 / 100"
 local function getStarLightHudCount()
 	local pg = player:FindFirstChild("PlayerGui")
 	if not pg then return nil, nil end
 
-	local containers = {}
+	local labels = {}
 	for _, obj in ipairs(pg:GetDescendants()) do
-		if obj:IsA("TextLabel") or obj:IsA("TextButton") then
-			local t = string.lower(tostring(obj.Text or ""))
-			if string.find(t, "star's lights", 1, true) or string.find(t, "stars lights", 1, true) or string.find(t, "star's light", 1, true) then
-				table.insert(containers, obj.Parent or obj)
-				table.insert(containers, obj.Parent and obj.Parent.Parent or obj)
-				table.insert(containers, obj)
+		if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible and not isInOurGui(obj) then
+			table.insert(labels, obj)
+		end
+	end
+
+	-- 1. Label itself contains count + star/light word
+	for _, lbl in ipairs(labels) do
+		local t = string.lower(tostring(lbl.Text or ""))
+		local cur, max = parseCountText(t)
+		if cur and max then
+			if string.find(t, "star", 1, true) or string.find(t, "return", 1, true) or string.find(t, "light", 1, true) then
+				return cur, max
 			end
 		end
 	end
 
-	for _, root in ipairs(containers) do
-		if root then
-			for _, d in ipairs(root:GetDescendants()) do
-				if d:IsA("TextLabel") or d:IsA("TextButton") then
-					local cur, max = parseCountText(d.Text)
-					if cur and max then
-						return cur, max
+	-- 2. Label says "Return to Star!" or "Star's lights" -> find X/Y nearby
+	for _, lbl in ipairs(labels) do
+		local t = string.lower(tostring(lbl.Text or ""))
+		if string.find(t, "return to star", 1, true)
+			or string.find(t, "star's lights", 1, true)
+			or string.find(t, "stars lights", 1, true)
+			or string.find(t, "star's light", 1, true)
+			or (string.find(t, "star", 1, true) and string.find(t, "light", 1, true))
+		then
+			local p = lbl.Parent
+			for _ = 1, 4 do
+				if not p then break end
+				for _, d in ipairs(p:GetDescendants()) do
+					if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text and not isInOurGui(d) then
+						local cur, max = parseCountText(d.Text)
+						if cur and max then
+							return cur, max
+						end
 					end
 				end
+				p = p.Parent
 			end
 		end
 	end
 
-	local hasStarLabel = false
-	for _, obj in ipairs(pg:GetDescendants()) do
-		if obj:IsA("TextLabel") and obj.Visible then
-			local t = string.lower(tostring(obj.Text or ""))
-			if string.find(t, "star", 1, true) and string.find(t, "light", 1, true) then
-				hasStarLabel = true
-				break
-			end
-		end
-	end
-	if hasStarLabel then
-		for _, obj in ipairs(pg:GetDescendants()) do
-			if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Visible then
-				local cur, max = parseCountText(obj.Text)
-				if cur and max then
-					return cur, max
-				end
+	-- 3. Any visible X / 100 on left half of screen (Star's lights HUD is left-aligned)
+	local cam = workspace.CurrentCamera
+	local vpSize = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+	for _, lbl in ipairs(labels) do
+		local cur, max = parseCountText(lbl.Text)
+		if cur and max and max == 100 then
+			if lbl.AbsolutePosition.X < vpSize.X * 0.45 then
+				return cur, max
 			end
 		end
 	end
@@ -480,27 +520,24 @@ local function isStarLightHudComplete()
 	return cur ~= nil and max ~= nil and max > 0 and cur >= max
 end
 
-local function isUuidName(name)
+local function isUuidOrObfuscatedName(name)
 	if not name then return false end
-	return string.match(name, "^[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+$") ~= nil
-end
-
-local function hasPointLight(obj)
-	if obj:IsA("PointLight") then return true end
-	for _, d in ipairs(obj:GetDescendants()) do
-		if d:IsA("PointLight") then return true end
+	-- Standard UUID with dashes
+	if string.match(name, "^[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+%-[0-9a-fA-F]+$") then
+		return true
+	end
+	-- Long hex/alphanumeric random ID (no dashes)
+	if #name >= 16 and string.match(name, "^[0-9a-fA-F]+$") then
+		return true
 	end
 	return false
 end
 
-local function looksLikeLightPart(part)
-	if not part then return false end
-	if hasPointLight(part) then return true end
-	if part:IsA("BasePart") then
-		if part.Material == Enum.Material.Neon then return true end
-		local c = part.Color
-		if (c.R > 0.7 and c.G > 0.6 and c.B < 0.5) then return true end
-		if (c.R > 0.8 and c.G > 0.8 and c.B > 0.6) then return true end
+local function hasPointLight(obj)
+	if not obj then return false end
+	if obj:IsA("PointLight") then return true end
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("PointLight") then return true end
 	end
 	return false
 end
@@ -534,10 +571,10 @@ local function isPresentLike(obj)
 	return false
 end
 
-local function collectUuidChildren(container)
+local function collectChildrenFromContainer(container)
 	local parts = {}
 	for _, child in ipairs(container:GetChildren()) do
-		if (child:IsA("BasePart") or child:IsA("Model")) and isUuidName(child.Name) then
+		if (child:IsA("BasePart") or child:IsA("Model")) and not isPresentLike(child) then
 			table.insert(parts, child)
 		end
 	end
@@ -553,8 +590,9 @@ local function getStarLightsList()
 	local character = player.Character
 	local camera = workspace.CurrentCamera
 
-	-- If HUD says 100/100, no lights left
+	-- At 100/100 or already marked complete -> no lights left
 	if isStarLightHudComplete() or isAccountMarkedComplete() then
+		table.clear(knownLightObjects)
 		return list
 	end
 
@@ -564,6 +602,7 @@ local function getStarLightsList()
 		if camera and (obj == camera or obj:IsDescendantOf(camera)) then return end
 		if isPresentLike(obj) then return end
 		seen[obj] = true
+		knownLightObjects[obj] = true
 		table.insert(list, obj)
 	end
 
@@ -582,28 +621,27 @@ local function getStarLightsList()
 	end
 	if #list > 0 then return list end
 
-	-- 2. Direct UUID parts in Workspace with PointLight / light look
+	-- 2. Direct UUID parts in Workspace with PointLight
 	for _, obj in ipairs(workspace:GetChildren()) do
-		if obj:IsA("BasePart") and isUuidName(obj.Name) and looksLikeLightPart(obj) then
+		if (obj:IsA("BasePart") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and hasPointLight(obj) then
 			add(obj)
 		end
 	end
 	if #list > 0 then return list end
 
-	-- 3. UUID folder in Workspace containing UUID parts (new spawn layout)
+	-- 3. UUID folder in Workspace containing parts with PointLight / matching remaining count
 	local bestFolder, bestScore = nil, -1
 	for _, obj in ipairs(workspace:GetChildren()) do
-		if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidName(obj.Name) and not isPresentLike(obj) then
-			local children = collectUuidChildren(obj)
-			if #children > 0 and #children <= 150 then
+		if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and not isPresentLike(obj) then
+			local children = collectChildrenFromContainer(obj)
+			if #children > 0 and #children <= 120 then
 				local score = 0
 				local lightish = 0
 				for _, c in ipairs(children) do
-					if looksLikeLightPart(c) then lightish += 1 end
+					if hasPointLight(c) then lightish += 1 end
 				end
-				if lightish > 0 then score += 3 end
+				if lightish > 0 then score += 5 end
 				if remainingHud and math.abs(#children - remainingHud) <= 2 then score += 4 end
-				if curHud and maxHud then score += 1 end
 				if #children <= 100 then score += 1 end
 
 				if score > bestScore then
@@ -616,31 +654,16 @@ local function getStarLightsList()
 
 	if bestFolder and bestScore > 0 then
 		lastLightContainer = bestFolder
-		for _, c in ipairs(collectUuidChildren(bestFolder)) do
+		for _, c in ipairs(collectChildrenFromContainer(bestFolder)) do
 			add(c)
 		end
 		return list
-	end
-
-	-- 4. Fallback: if HUD quest active and still none found, take first UUID folder not present
-	if (remainingHud and remainingHud > 0) or (curHud and maxHud and curHud < maxHud) then
-		for _, obj in ipairs(workspace:GetChildren()) do
-			if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidName(obj.Name) and not isPresentLike(obj) then
-				local children = collectUuidChildren(obj)
-				if #children > 0 and #children <= 100 then
-					lastLightContainer = obj
-					for _, c in ipairs(children) do add(c) end
-					return list
-				end
-			end
-		end
 	end
 
 	return list
 end
 
 local function countUncollectedLights()
-	-- 100/100 or marked complete -> zero remaining
 	if isStarLightHudComplete() or isAccountMarkedComplete() then
 		return 0
 	end
@@ -668,7 +691,7 @@ local function countUncollectedLights()
 end
 
 --========================================================
--- Pickup lookup (no "cane" name searches anymore)
+-- Pickup / Cane lookup (UUID/obfuscated in Workspace, no name "cane")
 --========================================================
 local function getCanesList()
 	local list = {}
@@ -676,36 +699,54 @@ local function getCanesList()
 	local character = player.Character
 	local camera = workspace.CurrentCamera
 
+	local lightsActive = not isStarLightHudComplete()
+		and not isAccountMarkedComplete()
+		and (countUncollectedLights() > 0 or (lastLightContainer ~= nil))
+
 	local function add(obj)
 		if not obj or seen[obj] then return end
 		if obj == character or (character and obj:IsDescendantOf(character)) then return end
 		if camera and (obj == camera or obj:IsDescendantOf(camera)) then return end
-		if lastLightContainer and (obj == lastLightContainer or obj:IsDescendantOf(lastLightContainer)) then return end
+		if obj == workspace.Terrain or obj == getChristmasMap() then return end
+		if isInOurGui(obj) then return end
 		if isPresentLike(obj) then return end
-		if looksLikeLightPart(obj) then return end
+		if knownLightObjects[obj] then return end
+		if lastLightContainer and (obj == lastLightContainer or obj:IsDescendantOf(lastLightContainer)) then return end
+		-- If Star lights are currently active, skip direct PointLight objects (those are lights)
+		if lightsActive and hasPointLight(obj) then return end
+		-- Skip Star NPC / pads / shops
+		local n = string.lower(obj.Name)
+		if string.find(n, "starcabin", 1, true) or n == "star" or string.find(n, "pad", 1, true) or string.find(n, "shop", 1, true) then
+			return
+		end
+
 		seen[obj] = true
 		table.insert(list, obj)
 	end
 
-	local roots = { workspace }
-	local map = getChristmasMap()
-	if map then table.insert(roots, map) end
-
-	for _, root in ipairs(roots) do
-		for _, obj in ipairs(root:GetChildren()) do
-			if obj:IsA("Folder") or obj:IsA("Model") then
-				if isUuidName(obj.Name) and not isPresentLike(obj) then
-					local children = collectUuidChildren(obj)
-					if #children > 0 then
-						for _, c in ipairs(children) do
-							add(c)
-						end
-					elseif obj:IsA("Model") then
-						add(obj)
-					end
+	-- 1. Scan direct children of Workspace (spawned collectibles live here)
+	for _, obj in ipairs(workspace:GetChildren()) do
+		if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) then
+			if not isPresentLike(obj) and obj ~= lastLightContainer then
+				local children = collectChildrenFromContainer(obj)
+				if #children > 0 then
+					for _, c in ipairs(children) do add(c) end
+				elseif obj:IsA("Model") then
+					add(obj)
 				end
-			elseif obj:IsA("BasePart") and isUuidName(obj.Name) then
-				add(obj)
+			end
+		elseif obj:IsA("BasePart") and isUuidOrObfuscatedName(obj.Name) then
+			add(obj)
+		end
+	end
+
+	-- 2. Also scan direct UUID folders inside ChristmasMap if present
+	local map = getChristmasMap()
+	if map then
+		for _, obj in ipairs(map:GetChildren()) do
+			if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and not isPresentLike(obj) then
+				local children = collectChildrenFromContainer(obj)
+				for _, c in ipairs(children) do add(c) end
 			end
 		end
 	end
@@ -815,7 +856,7 @@ end
 local function isNegativeButtonText(text)
 	text = string.lower(tostring(text or ""))
 	local trimmed = text:match("^%s*(.-)%s*$") or ""
-	if trimmed == "no" or trimmed == "decline" or trimmed == "cancel" or trimmed == "close" or trimmed == "exit" or trimmed == "x" then
+	if trimmed == "no" or trimmed == "decline" or trimmed == "cancel" or trimmed == "close" or trimmed == "exit" or trimmed == "x" or trimmed == "back" then
 		return true
 	end
 	if string.find(trimmed, "no", 1, true) and #trimmed <= 4 then
@@ -830,7 +871,7 @@ local function findDialogueActionButton()
 
 	local best, bestScore = nil, -1
 	for _, obj in ipairs(pg:GetDescendants()) do
-		if obj:IsA("GuiButton") and obj.Visible then
+		if obj:IsA("GuiButton") and obj.Visible and not isInOurGui(obj) then
 			local txt = getButtonText(obj)
 			local name = string.lower(tostring(obj.Name or ""))
 			local combined = txt .. " " .. name
@@ -838,16 +879,21 @@ local function findDialogueActionButton()
 				local trimmed = txt:match("^%s*(.-)%s*$") or ""
 				local score = 0
 				if trimmed == "yes" or name == "yes" or name == "yesbutton" then score = 10 end
-				if trimmed == "accept" or trimmed == "sure" or trimmed == "help" then score = 9 end
+				if trimmed == "accept" or trimmed == "claim" or trimmed == "finish" or trimmed == "done" or trimmed == "complete" then score = 10 end
+				if trimmed == "sure" or trimmed == "help" or trimmed == "reward" or trimmed == "collect" then score = 9 end
 				if trimmed == "okay" or trimmed == "ok" or trimmed == "continue" or trimmed == "next" then score = 8 end
-				if trimmed == "start" or trimmed == "begin" or trimmed == "go" or trimmed == "done" or trimmed == "finish" or trimmed == "claim" or trimmed == "take" then score = 7 end
+				if trimmed == "take" or trimmed == "turn in" or string.find(trimmed, "turn in", 1, true) then score = 8 end
 				if string.find(combined, "yes", 1, true) then score = math.max(score, 9) end
+				if string.find(combined, "claim", 1, true) or string.find(combined, "finish", 1, true) or string.find(combined, "complete", 1, true) then score = math.max(score, 9) end
 				if string.find(combined, "next", 1, true) or string.find(combined, "continue", 1, true) then score = math.max(score, 8) end
-				if string.find(combined, "start", 1, true) or string.find(combined, "begin", 1, true) then score = math.max(score, 7) end
+				if trimmed == "start" or trimmed == "begin" then score = math.max(score, 5) end
 
 				local bg = obj.BackgroundColor3
 				if bg.G > bg.R and bg.G > bg.B then
 					score += 3
+				elseif bg.R > bg.G and bg.R > bg.B and score > 0 then
+					-- red button: likely "No", penalize
+					score -= 4
 				end
 
 				if score > bestScore then
@@ -864,23 +910,27 @@ end
 local function findDialogueGui()
 	local pg = player:FindFirstChild("PlayerGui")
 	if not pg then return nil end
+	local hudComplete = isStarLightHudComplete()
+
 	for _, obj in ipairs(pg:GetDescendants()) do
-		if obj:IsA("GuiObject") and obj.Visible then
-			local hasStarText = false
+		if obj:IsA("GuiObject") and obj.Visible and not isInOurGui(obj) then
+			local hasStarText = hudComplete
 			local hasActionButton = false
 			for _, d in ipairs(obj:GetDescendants()) do
-				if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text then
+				if not hasStarText and (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text and not isInOurGui(d) then
 					local t = string.lower(d.Text)
-					if string.find(t, "star", 1, true) and
-						(string.find(t, "help", 1, true) or string.find(t, "hello", 1, true) or string.find(t, "quest", 1, true) or string.find(t, "light", 1, true)) then
+					if (string.find(t, "star", 1, true) or string.find(t, "return", 1, true)) and
+						(string.find(t, "help", 1, true) or string.find(t, "hello", 1, true) or string.find(t, "quest", 1, true) or string.find(t, "light", 1, true) or string.find(t, "return", 1, true)) then
 						hasStarText = true
 					end
 				end
-				if d:IsA("GuiButton") and d.Visible then
+				if d:IsA("GuiButton") and d.Visible and not isInOurGui(d) then
 					local txt = getButtonText(d)
 					if not isNegativeButtonText(txt) then
 						local trimmed = txt:match("^%s*(.-)%s*$") or ""
-						if trimmed == "yes" or trimmed == "next" or trimmed == "continue" or trimmed == "accept" or trimmed == "ok" or trimmed == "okay" then
+						if trimmed == "yes" or trimmed == "next" or trimmed == "continue" or trimmed == "accept"
+							or trimmed == "ok" or trimmed == "okay" or trimmed == "claim" or trimmed == "finish"
+							or trimmed == "done" or trimmed == "complete" or trimmed == "collect" then
 							hasActionButton = true
 						end
 					end
@@ -1140,9 +1190,11 @@ local function getShopGui()
 
 	for _, obj in ipairs(pg:GetDescendants()) do
 		if obj:IsA("ScreenGui") or obj:IsA("GuiObject") then
-			local n = string.lower(obj.Name)
-			if n == "shop" or n == "rewardshop" or string.find(n, "shop", 1, true) then
-				return obj
+			if not isInOurGui(obj) then
+				local n = string.lower(obj.Name)
+				if n == "shop" or n == "rewardshop" or string.find(n, "shop", 1, true) then
+					return obj
+				end
 			end
 		end
 	end
@@ -1228,13 +1280,13 @@ end
 --========================================================
 -- GUI
 --========================================================
-local screenGui = Instance.new("ScreenGui")
+screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(300, 350)
+frame.Size = UDim2.fromOffset(300, 360)
 frame.AnchorPoint = Vector2.new(0.5, 0.5)
 frame.Position = UDim2.new(0.5, 0, 0.5, 0)
 frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
@@ -1672,9 +1724,6 @@ end
 --========================================================
 -- Star Quest interaction
 --========================================================
-local doStarQuestTrip
-local collectStarLights
-
 doStarQuestTrip = function(hrp, myId)
 	local star = getStarNpc()
 	if not star then
@@ -1745,7 +1794,7 @@ doStarQuestTrip = function(hrp, myId)
 
 	if not dialogueSeen then
 		if hudComplete then
-			-- HUD already 100/100; treat as already accepted to avoid hanging
+			setStatus(true, "Star prompt pressed (100/100)")
 			return true
 		end
 		setStatus(false, "Star UI did not open")
@@ -1789,7 +1838,7 @@ collectStarLights = function(hrp, myId)
 	while starRunning and starRunId == myId and not closed do
 		local curHud, maxHud = getStarLightHudCount()
 		if curHud and maxHud and maxHud > 0 and curHud >= maxHud then
-			setStatus(true, "Star's lights " .. curHud .. "/" .. maxHud .. " - done collecting!")
+			setStatus(true, "Star's lights " .. curHud .. "/" .. maxHud .. " - return to Star!")
 			break
 		end
 
