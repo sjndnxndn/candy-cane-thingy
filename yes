@@ -7,14 +7,14 @@ local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local player = Players.LocalPlayer
 
-local VERSION = "1.21"
+local VERSION = "1.22"
 local MIN_SPEED, MAX_SPEED = 16, 50
 local DEFAULT_SPEED = 35
 local DEFAULT_MAX_CANES = 400
 local MAX_CANES_LIMIT = 400
 local STEP_DISTANCE = 10
 local STEP_PAUSE = 0.1
-local MAX_UP = 20
+local MAX_UP = 25
 local GROUND_TIMEOUT = 3
 local DEPOSIT_WAIT = 1.0
 local REACHED_DISTANCE = 0.5
@@ -63,15 +63,14 @@ local autoShop = true
 
 local starRunning = false
 local starRunId = 0
-local pcSpoofed = false
 local collectedLights = {}
 local lightAttempts = {}
 local lastLightContainer = nil
 local knownLightObjects = {}
 
 local screenGui
-local doStarQuestTrip
-local collectStarLights
+local setStatus, setRunning, setStarRunning, updateInfo
+local doStarQuestTrip, collectStarLights
 
 local function addConn(conn)
 	table.insert(connections, conn)
@@ -79,19 +78,8 @@ local function addConn(conn)
 end
 
 --========================================================
--- Safe Enum / Executor helpers
+-- Safe executor helpers
 --========================================================
-local function safeKeyCode(name, fallback)
-	local ok, code = pcall(function()
-		return Enum.KeyCode[name]
-	end)
-	if ok and code then return code end
-	return fallback
-end
-
-local KEY_E = safeKeyCode("E", nil)
-local KEY_X = safeKeyCode("ButtonX", KEY_E)
-
 local function getGlobalFunction(name)
 	local ok, fn = pcall(function()
 		if rawget(getfenv(), name) then return rawget(getfenv(), name) end
@@ -104,6 +92,11 @@ local function getGlobalFunction(name)
 	end
 	return nil
 end
+
+local KEY_E = nil
+pcall(function()
+	KEY_E = Enum.KeyCode.E
+end)
 
 local function isInOurGui(obj)
 	if not screenGui or not obj then return false end
@@ -144,7 +137,7 @@ local function markAccountComplete()
 	local appendfileFn = getGlobalFunction("appendfile")
 
 	if not writefileFn and not appendfileFn then
-		setStatus(false, "Executor missing writefile/appendfile")
+		if setStatus then setStatus(false, "Executor missing writefile/appendfile") end
 		return false
 	end
 
@@ -168,80 +161,11 @@ local function markAccountComplete()
 	end
 
 	if ok then
-		setStatus(true, "Star Quest completed! Saved for " .. player.Name)
+		if setStatus then setStatus(true, "Star Quest completed! Saved for " .. player.Name) end
 		return true
 	end
-	setStatus(false, "Failed to save Star Quest file")
+	if setStatus then setStatus(false, "Failed to save Star Quest file") end
 	return false
-end
-
---========================================================
--- PC spoof
---========================================================
-local function getCurrentNamecallMethod()
-	local ok, m = pcall(function() return getnamecallmethod() end)
-	if ok and m then return m end
-	local fn = getGlobalFunction("getnamecallmethod")
-	if fn then
-		local ok2, m2 = pcall(fn)
-		if ok2 then return m2 end
-	end
-	return nil
-end
-
-local function spoofPC()
-	if pcSpoofed then return end
-	pcSpoofed = true
-
-	local UIS = UserInputService
-	local hookmetamethodFn = getGlobalFunction("hookmetamethod")
-	if hookmetamethodFn then
-		pcall(function()
-			local oldIndex
-			oldIndex = hookmetamethodFn(game, "__index", function(self, key)
-				if self == UIS then
-					if key == "KeyboardEnabled" or key == "MouseEnabled" or key == "GamepadEnabled" then
-						return true
-					elseif key == "TouchEnabled" then
-						return false
-					end
-				end
-				return oldIndex(self, key)
-			end)
-
-			local oldNamecall
-			oldNamecall = hookmetamethodFn(game, "__namecall", function(self, ...)
-				local method = getCurrentNamecallMethod()
-				if self == UIS and method and string.lower(method) == "getplatform" then
-					return Enum.Platform.Windows
-				end
-				return oldNamecall(self, ...)
-			end)
-		end)
-		return
-	end
-
-	local getrawmetatableFn = getGlobalFunction("getrawmetatable")
-	local setreadonlyFn = getGlobalFunction("setreadonly")
-	if getrawmetatableFn then
-		pcall(function()
-			local mt = getrawmetatableFn(game)
-			if mt and mt.__index then
-				local oldIndex = mt.__index
-				mt.__index = function(self, key)
-					if self == UIS then
-						if key == "KeyboardEnabled" or key == "MouseEnabled" or key == "GamepadEnabled" then
-							return true
-						elseif key == "TouchEnabled" then
-							return false
-						end
-					end
-					return oldIndex(self, key)
-				end
-				if setreadonlyFn then pcall(setreadonlyFn, mt, false) end
-			end
-		end)
-	end
 end
 
 --========================================================
@@ -742,10 +666,6 @@ local function getCanesList()
 	local character = player.Character
 	local camera = workspace.CurrentCamera
 
-	local lightsActive = not isStarLightHudComplete()
-		and not isAccountMarkedComplete()
-		and (countUncollectedLights() > 0 or (lastLightContainer ~= nil))
-
 	local function add(obj)
 		if not obj or seen[obj] then return end
 		if obj == character or (character and obj:IsDescendantOf(character)) then return end
@@ -755,7 +675,6 @@ local function getCanesList()
 		if isPresentLike(obj) then return end
 		if knownLightObjects[obj] then return end
 		if lastLightContainer and (obj == lastLightContainer or obj:IsDescendantOf(lastLightContainer)) then return end
-		if lightsActive and hasPointLight(obj) then return end
 		local n = string.lower(obj.Name)
 		if string.find(n, "starcabin", 1, true) or n == "star" or string.find(n, "pad", 1, true) or string.find(n, "shop", 1, true) then
 			return
@@ -786,6 +705,8 @@ local function getCanesList()
 			if (obj:IsA("Folder") or obj:IsA("Model")) and isUuidOrObfuscatedName(obj.Name) and not isPresentLike(obj) then
 				local children = collectChildrenFromContainer(obj)
 				for _, c in ipairs(children) do add(c) end
+			elseif obj:IsA("BasePart") and isUuidOrObfuscatedName(obj.Name) then
+				add(obj)
 			end
 		end
 	end
@@ -989,26 +910,26 @@ local function findDialogueGui()
 end
 
 --========================================================
--- Prompt trigger (safe + comprehensive)
+-- Prompt trigger (no hookmetamethod, no ButtonX)
 --========================================================
-local function pressKey(keyCode, hold)
-	if not keyCode then return end
+local function pressE(hold)
+	if not KEY_E then return end
 	hold = hold or 0.15
 	local keypressFn = getGlobalFunction("keypress")
 	local keyreleaseFn = getGlobalFunction("keyrelease")
 
 	if keypressFn and keyreleaseFn then
-		pcall(keypressFn, keyCode)
+		pcall(keypressFn, KEY_E)
 		task.wait(hold)
-		pcall(keyreleaseFn, keyCode)
+		pcall(keyreleaseFn, KEY_E)
 	end
 
 	pcall(function()
-		VirtualInputManager:SendKeyEvent(true, keyCode, false, false)
+		VirtualInputManager:SendKeyEvent(true, KEY_E, false, false)
 	end)
 	task.wait(hold)
 	pcall(function()
-		VirtualInputManager:SendKeyEvent(false, keyCode, false, false)
+		VirtualInputManager:SendKeyEvent(false, KEY_E, false, false)
 	end)
 end
 
@@ -1062,19 +983,15 @@ local function triggerPromptComprehensive(target, promptOverride)
 			prompt.RequiresLineOfSight = false
 			prompt.HoldDuration = 0
 			if KEY_E then prompt.KeyboardKeyCode = KEY_E end
-			if KEY_X then prompt.GamepadKeyCode = KEY_X end
-			pcall(function() prompt.ClickablePrompt = true end)
 		end)
 
 		local worldPos = getPromptWorldPosition(prompt)
 
-		-- 1. fireproximityprompt
 		local firepromptFn = getGlobalFunction("fireproximityprompt")
 		if firepromptFn then
 			pcall(firepromptFn, prompt)
 		end
 
-		-- 2. direct getconnections invocation
 		if prompt.Triggered then
 			pcall(invokeSignalConnections, prompt.Triggered, player)
 		end
@@ -1082,7 +999,6 @@ local function triggerPromptComprehensive(target, promptOverride)
 			pcall(invokeSignalConnections, ProximityPromptService.PromptTriggered, prompt, player)
 		end
 
-		-- 3. firesignal
 		local firesignalFn = getGlobalFunction("firesignal")
 		if firesignalFn then
 			if prompt.Triggered then
@@ -1101,18 +1017,12 @@ local function triggerPromptComprehensive(target, promptOverride)
 			end
 		end
 
-		-- 4. InputHold
 		pcall(function() prompt:InputHoldBegin() end)
 		task.wait(0.08)
 		pcall(function() prompt:InputHoldEnd() end)
 
-		-- 5. keypress E and Gamepad X
-		pressKey(KEY_E, 0.15)
-		if KEY_X and KEY_X ~= KEY_E then
-			pressKey(KEY_X, 0.15)
-		end
+		pressE(0.15)
 
-		-- 6. Click 3D-projected prompt position
 		if worldPos then
 			local cam = workspace.CurrentCamera
 			if cam then
@@ -1130,7 +1040,6 @@ local function triggerPromptComprehensive(target, promptOverride)
 			end
 		end
 
-		-- 7. ClickDetector fallback
 		if target then
 			for _, obj in ipairs(target:GetDescendants()) do
 				if obj:IsA("ClickDetector") then
@@ -1546,24 +1455,24 @@ starFarmButton.Font = Enum.Font.GothamBold
 starFarmButton.Text = "Start Star Quest"
 starFarmButton.Parent = frame
 
-local function updateInfo()
+updateInfo = function()
 	infoLabel.Text = "Speed: " .. speed .. " SPS   Canes: " .. collectedCount .. "/" .. maxCanes
 end
 
-local function setStatus(success, message)
+setStatus = function(success, message)
 	if closed then return end
 	status.Text = message
 	status.TextColor3 = success and Color3.fromRGB(80, 255, 80) or Color3.fromRGB(255, 80, 80)
 end
 
-local function setRunning(state)
+setRunning = function(state)
 	if closed then return end
 	running = state
 	toggleButton.Text = running and "Stop" or "Start"
 	toggleButton.BackgroundColor3 = running and Color3.fromRGB(200, 40, 40) or Color3.fromRGB(40, 160, 60)
 end
 
-local function setStarRunning(state)
+setStarRunning = function(state)
 	if closed then return end
 	starRunning = state
 	starFarmButton.Text = starRunning and "Stop Star Quest" or "Start Star Quest"
@@ -1802,8 +1711,6 @@ doStarQuestTrip = function(hrp, myId)
 		return "failed"
 	end
 
-	spoofPC()
-
 	local beforeCur, beforeMax = getStarLightHudCount()
 	local hudCompleteBefore = beforeCur ~= nil and beforeMax ~= nil and beforeMax > 0 and beforeCur >= beforeMax
 
@@ -1997,7 +1904,7 @@ collectStarLights = function(hrp, myId)
 		touchPartWithCharacter(hrp, best)
 		triggerPromptObject(best)
 		activatePromptOnObject(best)
-		pressKey(KEY_E, 0.1)
+		pressE(0.1)
 		task.wait(0.35)
 
 		lightAttempts[best] = (lightAttempts[best] or 0) + 1
