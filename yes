@@ -1,4 +1,4 @@
-print("CaneRush v1.34 loaded")
+print("CaneRush v1.35 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,31 +8,26 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.34"
+local VERSION = "1.35"
 
--- >>> PUT YOUR DISCORD WEBHOOK URL HERE <<<
 local WEBHOOK_URL = "https://discord.com/api/webhooks/YOUR_WEBHOOK_ID/YOUR_WEBHOOK_TOKEN"
 
-local MIN_SPEED, MAX_SPEED, DEFAULT_SPEED = 16, 50, 30
 local DEFAULT_MAX_CANES, MAX_CANES_LIMIT = 400, 400
 local MAX_UP = 35
 local REACHED_DISTANCE = 3.5
 local DEPOSIT_WAIT = 1.2
 local DEPOSIT_RESET_DISTANCE = 120
 
--- Pathfinding / recovery
 local PATH_RECOMPUTE_INTERVAL = 5.0
 local STUCK_MOVE_THRESHOLD = 0.5
 local STUCK_TIME_LIMIT = 2.2
 local SPAWN_STUCK_TIME_LIMIT = 6.0
 
-local STAR_FRONT_DISTANCE = 2.5
 local DIALOGUE_TIMEOUT = 8
 local DIALOGUE_MAX_CLICKS = 8
 local PROMPT_RETRY_INTERVAL = 0.55
 local STAR_MAX_ATTEMPTS = 3
 local STAR_ATTEMPT_PAUSE = 0.8
-local QUEST_LIGHTS_REQUIRED = 100
 local LIGHT_MAX_RETRIES = 3
 
 local SHOP_OPEN_TIMEOUT = 3
@@ -49,7 +44,6 @@ local padOptions = { "santa", "north" }
 local padLabels = { santa = "Santa Pad", north = "North Pole" }
 local padIndex = 1
 local selectedPad = "santa"
-local speed = DEFAULT_SPEED
 local maxCanes = DEFAULT_MAX_CANES
 local running = false
 local closed = false
@@ -67,6 +61,7 @@ local cachedSantaPos = nil
 local connections = {}
 local screenGui
 local statusLbl, infoLbl, startBtn, starBtn
+local pathVizFolder = nil
 local setStatus, setRunning, setStarRunning, updateInfo
 
 local function addConn(c)
@@ -158,37 +153,79 @@ local function isInOurGui(obj)
     return obj == screenGui or obj:IsDescendantOf(screenGui)
 end
 
-local function isOnScreen(obj)
-    if not obj then return false end
-    local ok, pos, size = pcall(function()
-        return obj.AbsolutePosition, obj.AbsoluteSize
-    end)
-    if not ok or not pos or not size then return false end
-    if size.X <= 0 or size.Y <= 0 then return false end
-    local cam = workspace.CurrentCamera
-    local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
-    if pos.X + size.X < -100 or pos.Y + size.Y < -100 then return false end
-    if pos.X > vp.X + 100 or pos.Y > vp.Y + 100 then return false end
-    return true
+-- Path visualization
+local function clearPathViz()
+    if pathVizFolder then
+        pcall(function() pathVizFolder:Destroy() end)
+        pathVizFolder = nil
+    end
+    local old = workspace:FindFirstChild("CaneRushPathViz")
+    if old then pcall(function() old:Destroy() end) end
 end
 
-local function isGuiTrulyVisible(obj)
-    if not obj then return false end
-    local cur = obj
-    local depth = 0
-    while cur and cur ~= game and depth < 30 do
-        if cur:IsA("ScreenGui") or cur:IsA("LayerCollector") then
-            if not cur.Enabled then return false end
-        elseif cur:IsA("GuiObject") then
-            if not cur.Visible then return false end
-            if cur:IsA("TextLabel") or cur:IsA("TextButton") or cur:IsA("TextBox") then
-                if cur.TextTransparency and cur.TextTransparency >= 0.99 then return false end
+local function drawPathViz(waypoints, targetPos, isRecovery)
+    clearPathViz()
+    if not waypoints or #waypoints < 2 then return end
+    local folder = Instance.new("Folder")
+    folder.Name = "CaneRushPathViz"
+    folder.Parent = workspace
+    pathVizFolder = folder
+
+    local color = isRecovery and Color3.fromRGB(255, 140, 0) or Color3.fromRGB(0, 220, 255)
+    local ballSize = Vector3.new(0.9, 0.9, 0.9)
+    local lineThickness = 0.18
+
+    for i = 1, #waypoints do
+        local p = waypoints[i].Position
+        if i > 1 then
+            local prev = waypoints[i - 1].Position
+            local mid = (prev + p) / 2
+            local dist = (p - prev).Magnitude
+            if dist > 0.5 then
+                local seg = Instance.new("Part")
+                seg.Name = "PathSeg"
+                seg.Anchored = true
+                seg.CanCollide = false
+                seg.CanQuery = false
+                seg.CanTouch = false
+                seg.Material = Enum.Material.Neon
+                seg.Color = color
+                seg.Transparency = 0.25
+                seg.Size = Vector3.new(lineThickness, lineThickness, dist)
+                seg.CFrame = CFrame.lookAt(mid, p)
+                seg.Parent = folder
             end
         end
-        cur = cur.Parent
-        depth = depth + 1
+        local ball = Instance.new("Part")
+        ball.Name = "PathPoint"
+        ball.Shape = Enum.PartType.Ball
+        ball.Anchored = true
+        ball.CanCollide = false
+        ball.CanQuery = false
+        ball.CanTouch = false
+        ball.Material = Enum.Material.Neon
+        ball.Color = color
+        ball.Transparency = 0.15
+        ball.Size = ballSize
+        ball.Position = p + Vector3.new(0, 0.6, 0)
+        ball.Parent = folder
     end
-    return isOnScreen(obj)
+
+    if targetPos then
+        local tBall = Instance.new("Part")
+        tBall.Name = "PathTarget"
+        tBall.Shape = Enum.PartType.Ball
+        tBall.Anchored = true
+        tBall.CanCollide = false
+        tBall.CanQuery = false
+        tBall.CanTouch = false
+        tBall.Material = Enum.Material.Neon
+        tBall.Color = Color3.fromRGB(0, 255, 100)
+        tBall.Transparency = 0
+        tBall.Size = Vector3.new(1.5, 1.5, 1.5)
+        tBall.Position = targetPos + Vector3.new(0, 0.8, 0)
+        tBall.Parent = folder
+    end
 end
 
 -- Completion file
@@ -567,7 +604,7 @@ local function getStarLights()
     end
 
     for _, o in ipairs(workspace:GetChildren()) do
-        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character then
+        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character and o.Name ~= "CaneRushPathViz" then
             if (o:IsA("BasePart") or o:IsA("Model")) and not isPresent(o) and hasLight(o) then
                 add(o)
             end
@@ -577,7 +614,7 @@ local function getStarLights()
 
     local bestFolder, bestScore = nil, -1
     for _, o in ipairs(workspace:GetChildren()) do
-        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character then
+        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character and o.Name ~= "CaneRushPathViz" then
             if (o:IsA("Folder") or o:IsA("Model")) and not isPresent(o) then
                 local ch = childrenOf(o)
                 if #ch > 0 and #ch <= 150 then
@@ -627,7 +664,7 @@ local function getPickups()
     local function add(o)
         if not o or seen[o] or o == player.Character or isPresent(o) then return end
         if player.Character and o:IsDescendantOf(player.Character) then return end
-        if o == workspace.Terrain or o == map or o == workspace.CurrentCamera then return end
+        if o == workspace.Terrain or o == map or o == workspace.CurrentCamera or o.Name == "CaneRushPathViz" then return end
         if lightsActive and knownLightObjects[o] then return end
         if lastLightContainer and (o == lastLightContainer or o:IsDescendantOf(lastLightContainer)) then return end
         if hasLight(o) then return end
@@ -641,7 +678,7 @@ local function getPickups()
     end
 
     for _, o in ipairs(workspace:GetChildren()) do
-        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character then
+        if o ~= map and o ~= workspace.Terrain and o ~= workspace.CurrentCamera and o ~= player.Character and o.Name ~= "CaneRushPathViz" then
             if o:IsA("Folder") then
                 if isUuid(o.Name) and not isPresent(o) and o ~= lastLightContainer then
                     for _, c in ipairs(o:GetDescendants()) do
@@ -680,6 +717,17 @@ local function stopHumanoid(hrp)
     end
 end
 
+local function getAliveHRP()
+    local char = player.Character
+    if not char then return nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if hum and hrp and hum.Health > 0 then
+        return hrp, hum
+    end
+    return nil, nil
+end
+
 local function resetCharacterForRecovery(hrp, reason)
     sendWebhookThrottled("char_reset", "♻️ Resetting Character", "Stuck and unable to path to spawn. Reason: " .. tostring(reason), 15158332, 8)
     if setStatus then setStatus(false, "Stuck! Resetting character...") end
@@ -696,59 +744,84 @@ local function resetCharacterForRecovery(hrp, reason)
     return false
 end
 
--- Pathfinding with 5s recompute, target-change recompute, spawn recovery, and reset
+-- Pathfinding with 5s recompute, path visualization, spawn recovery, and auto-continue after reset
 local function walkTo(hrp, targetOrGetter, id, isStar)
-    local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
-    if not hum then return "dead" end
+    local activeHrp, activeHum = getAliveHRP()
+    if not activeHrp then
+        activeHrp, activeHum = hrp, (hrp and hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid"))
+    end
 
     local currentWps = nil
     local wpIndex = 1
     local lastPathTime = 0
     local lastTargetPos = nil
     local stuckTime = os.clock()
-    local lastPos = hrp.Position
+    local lastPos = activeHrp and activeHrp.Position or Vector3.new()
     local recoveryMode = false
     local recoveryStart = 0
     local spawnFailCount = 0
-    local activeTargetPos = nil
 
     while true do
         if closed or not loopActive(isStar, id) then
-            stopHumanoid(hrp)
+            clearPathViz()
+            stopHumanoid(activeHrp)
             return "stopped"
         end
-        if not hrp.Parent or not hum.Parent or hum.Health <= 0 then
-            stopHumanoid(hrp)
-            return "dead"
+
+        -- If character died/reset: wait for respawn and continue automatically
+        if not activeHrp or not activeHrp.Parent or not activeHum or not activeHum.Parent or activeHum.Health <= 0 then
+            clearPathViz()
+            if setStatus then setStatus(true, "Respawned - continuing farm...") end
+            local respawned = false
+            while not closed and loopActive(isStar, id) do
+                task.wait(0.2)
+                local h, hum = getAliveHRP()
+                if h and hum then
+                    activeHrp, activeHum = h, hum
+                    respawned = true
+                    break
+                end
+            end
+            if not respawned then
+                return "stopped"
+            end
+            currentWps = nil
+            lastPathTime = 0
+            lastTargetPos = nil
+            recoveryMode = false
+            spawnFailCount = 0
+            stuckTime = os.clock()
+            lastPos = activeHrp.Position
+            continue
         end
 
         local targetPos = targetOrGetter
         if type(targetOrGetter) == "function" then targetPos = targetOrGetter() end
         if not targetPos then
-            stopHumanoid(hrp)
+            clearPathViz()
+            stopHumanoid(activeHrp)
             return "stopped"
         end
-        activeTargetPos = targetPos
 
-        -- If target changed (new pickup/light/deposit), recompute path immediately
         if not lastTargetPos or (Vector3.new(targetPos.X, 0, targetPos.Z) - Vector3.new(lastTargetPos.X, 0, lastTargetPos.Z)).Magnitude > 2 then
             lastTargetPos = targetPos
             currentWps = nil
             lastPathTime = 0
             recoveryMode = false
             spawnFailCount = 0
+            clearPathViz()
         end
 
-        local flatDist = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
+        local flatDist = (Vector3.new(activeHrp.Position.X, 0, activeHrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
         if not recoveryMode and flatDist <= REACHED_DISTANCE then
-            stopHumanoid(hrp)
+            clearPathViz()
+            stopHumanoid(activeHrp)
             return "arrived"
         end
 
-        -- In recovery mode check if we reached spawn
         if recoveryMode then
             local spawnPos = getSpawnPosition()
-            local distSpawn = (Vector3.new(hrp.Position.X, 0, hrp.Position.Z) - Vector3.new(spawnPos.X, 0, spawnPos.Z)).Magnitude
+            local distSpawn = (Vector3.new(activeHrp.Position.X, 0, activeHrp.Position.Z) - Vector3.new(spawnPos.X, 0, spawnPos.Z)).Magnitude
             if distSpawn <= REACHED_DISTANCE + 2 then
                 recoveryMode = false
                 spawnFailCount = 0
@@ -758,7 +831,6 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             end
         end
 
-        -- Recompute path every 5s or if none
         if (not currentWps) or (os.clock() - lastPathTime >= PATH_RECOMPUTE_INTERVAL) then
             lastPathTime = os.clock()
             local goal = recoveryMode and getSpawnPosition() or targetPos
@@ -769,28 +841,28 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                 WaypointSpacing = 8,
             })
             local ok = pcall(function()
-                path:ComputeAsync(hrp.Position, goal)
+                path:ComputeAsync(activeHrp.Position, goal)
             end)
             if ok and path.Status == Enum.PathStatus.Success then
                 currentWps = path:GetWaypoints()
                 wpIndex = 2
-                if recoveryMode then
-                    spawnFailCount = 0
-                end
+                drawPathViz(currentWps, goal, recoveryMode)
+                if recoveryMode then spawnFailCount = 0 end
             else
                 currentWps = nil
+                clearPathViz()
                 if not recoveryMode then
                     recoveryMode = true
                     recoveryStart = os.clock()
                     spawnFailCount = spawnFailCount + 1
-                    if setStatus then setStatus(false, "No path! Trying to go to spawn...") end
+                    if setStatus then setStatus(false, "No path! Going to spawn...") end
                     sendWebhookThrottled("path_fail_spawn", "⚠️ Path Failed", "No path to target, trying to walk to Spawn.", 15105570, 6)
                 else
                     spawnFailCount = spawnFailCount + 1
                     if spawnFailCount >= 2 or (os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT) then
-                        resetCharacterForRecovery(hrp, "No path to spawn")
+                        resetCharacterForRecovery(activeHrp, "No path to spawn")
                         task.wait(1.0)
-                        return "reset"
+                        -- loop continues and waits for respawn without stopping farm
                     end
                 end
             end
@@ -800,23 +872,21 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
             local wp = currentWps[wpIndex]
             local wpos = wp.Position
             if wp.Action == Enum.PathWaypointAction.Jump then
-                pcall(function() hum.Jump = true end)
+                pcall(function() activeHum.Jump = true end)
             end
-            hum:MoveTo(wpos)
-            local d = (hrp.Position - wpos).Magnitude
+            activeHum:MoveTo(wpos)
+            local d = (activeHrp.Position - wpos).Magnitude
             if d <= 2.5 then
                 wpIndex = wpIndex + 1
                 if not currentWps[wpIndex] then currentWps = nil end
             end
         elseif not recoveryMode then
-            -- Direct move fallback
-            hum:MoveTo(targetPos)
+            activeHum:MoveTo(targetPos)
         end
 
-        -- Stuck detection
-        if (hrp.Position - lastPos).Magnitude < STUCK_MOVE_THRESHOLD then
+        if (activeHrp.Position - lastPos).Magnitude < STUCK_MOVE_THRESHOLD then
             if os.clock() - stuckTime > STUCK_TIME_LIMIT then
-                pcall(function() hum.Jump = true end)
+                pcall(function() activeHum.Jump = true end)
                 stuckTime = os.clock()
                 currentWps = nil
                 lastPathTime = 0
@@ -824,18 +894,17 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                     recoveryMode = true
                     recoveryStart = os.clock()
                     spawnFailCount = 0
-                    if setStatus then setStatus(false, "Can't move! Trying to go to spawn...") end
+                    if setStatus then setStatus(false, "Can't move! Going to spawn...") end
                     sendWebhookThrottled("stuck_spawn", "⚠️ Stuck", "Character can't move, trying to go to Spawn.", 15105570, 6)
                 else
-                    if (os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT) then
-                        resetCharacterForRecovery(hrp, "Stuck while going to spawn")
+                    if os.clock() - recoveryStart > SPAWN_STUCK_TIME_LIMIT then
+                        resetCharacterForRecovery(activeHrp, "Stuck while going to spawn")
                         task.wait(1.0)
-                        return "reset"
                     end
                 end
             end
         else
-            lastPos = hrp.Position
+            lastPos = activeHrp.Position
             stuckTime = os.clock()
         end
 
@@ -980,7 +1049,6 @@ local function fireButton(btn)
             fired = true
         end
     end)
-    -- Also physical click to be sure
     pcall(function()
         local c = btn.AbsolutePosition + btn.AbsoluteSize / 2
         VIM:SendMouseButtonEvent(c.X, c.Y, 0, true, game, 1)
@@ -1077,13 +1145,14 @@ local function findDialogueGui()
     return nil
 end
 
+-- GUI (no speed slider)
 screenGui = Instance.new("ScreenGui")
 screenGui.Name = "CaneGui"
 screenGui.ResetOnSpawn = false
 screenGui.Parent = player:WaitForChild("PlayerGui")
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(300, 360)
+frame.Size = UDim2.fromOffset(300, 310)
 frame.AnchorPoint = Vector2.new(0.5, 0.5)
 frame.Position = UDim2.new(0.5, 0, 0.5, 0)
 frame.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
@@ -1148,37 +1217,16 @@ startBtn.Parent = frame
 
 infoLbl = Instance.new("TextLabel")
 infoLbl.Size = UDim2.new(0.9, 0, 0, 22)
-infoLbl.Position = UDim2.new(0.05, 0, 0, 92)
+infoLbl.Position = UDim2.new(0.05, 0, 0, 90)
 infoLbl.BackgroundTransparency = 1
 infoLbl.TextColor3 = Color3.new(1, 1, 1)
 infoLbl.TextScaled = true
 infoLbl.Font = Enum.Font.Gotham
 infoLbl.Parent = frame
 
-local track = Instance.new("Frame")
-track.Size = UDim2.new(0.9, 0, 0, 8)
-track.Position = UDim2.new(0.05, 0, 0, 130)
-track.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
-track.BorderSizePixel = 0
-track.Active = true
-track.Parent = frame
-
-local fill = Instance.new("Frame")
-fill.Size = UDim2.new(0, 0, 1, 0)
-fill.BackgroundColor3 = Color3.fromRGB(80, 200, 255)
-fill.BorderSizePixel = 0
-fill.Parent = track
-
-local knob = Instance.new("Frame")
-knob.Size = UDim2.fromOffset(18, 18)
-knob.AnchorPoint = Vector2.new(0.5, 0.5)
-knob.Position = UDim2.new(0, 0, 0.5, 0)
-knob.BackgroundColor3 = Color3.new(1, 1, 1)
-knob.Parent = track
-
 statusLbl = Instance.new("TextLabel")
-statusLbl.Size = UDim2.new(0.9, 0, 0, 30)
-statusLbl.Position = UDim2.new(0.05, 0, 0, 160)
+statusLbl.Size = UDim2.new(0.9, 0, 0, 32)
+statusLbl.Position = UDim2.new(0.05, 0, 0, 116)
 statusLbl.BackgroundTransparency = 1
 statusLbl.TextColor3 = Color3.new(1, 1, 1)
 statusLbl.TextScaled = true
@@ -1188,7 +1236,7 @@ statusLbl.Parent = frame
 
 local maxLbl = Instance.new("TextLabel")
 maxLbl.Size = UDim2.new(0.5, 0, 0, 28)
-maxLbl.Position = UDim2.new(0.05, 0, 0, 196)
+maxLbl.Position = UDim2.new(0.05, 0, 0, 158)
 maxLbl.BackgroundTransparency = 1
 maxLbl.TextColor3 = Color3.new(1, 1, 1)
 maxLbl.TextScaled = true
@@ -1199,7 +1247,7 @@ maxLbl.Parent = frame
 
 local maxBox = Instance.new("TextBox")
 maxBox.Size = UDim2.new(0.4, 0, 0, 28)
-maxBox.Position = UDim2.new(0.55, 0, 0, 196)
+maxBox.Position = UDim2.new(0.55, 0, 0, 158)
 maxBox.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
 maxBox.TextColor3 = Color3.new(1, 1, 1)
 maxBox.TextScaled = true
@@ -1210,7 +1258,7 @@ maxBox.Parent = frame
 
 local padLbl = Instance.new("TextLabel")
 padLbl.Size = UDim2.new(0.5, 0, 0, 28)
-padLbl.Position = UDim2.new(0.05, 0, 0, 230)
+padLbl.Position = UDim2.new(0.05, 0, 0, 192)
 padLbl.BackgroundTransparency = 1
 padLbl.TextColor3 = Color3.new(1, 1, 1)
 padLbl.TextScaled = true
@@ -1221,7 +1269,7 @@ padLbl.Parent = frame
 
 local padBtn = Instance.new("TextButton")
 padBtn.Size = UDim2.new(0.4, 0, 0, 28)
-padBtn.Position = UDim2.new(0.55, 0, 0, 230)
+padBtn.Position = UDim2.new(0.55, 0, 0, 192)
 padBtn.BackgroundColor3 = Color3.fromRGB(50, 100, 180)
 padBtn.TextColor3 = Color3.new(1, 1, 1)
 padBtn.TextScaled = true
@@ -1231,7 +1279,7 @@ padBtn.Parent = frame
 
 local shopLbl = Instance.new("TextLabel")
 shopLbl.Size = UDim2.new(0.5, 0, 0, 28)
-shopLbl.Position = UDim2.new(0.05, 0, 0, 264)
+shopLbl.Position = UDim2.new(0.05, 0, 0, 226)
 shopLbl.BackgroundTransparency = 1
 shopLbl.TextColor3 = Color3.new(1, 1, 1)
 shopLbl.TextScaled = true
@@ -1242,7 +1290,7 @@ shopLbl.Parent = frame
 
 local shopBtn = Instance.new("TextButton")
 shopBtn.Size = UDim2.new(0.4, 0, 0, 28)
-shopBtn.Position = UDim2.new(0.55, 0, 0, 264)
+shopBtn.Position = UDim2.new(0.55, 0, 0, 226)
 shopBtn.BackgroundColor3 = Color3.fromRGB(40, 160, 60)
 shopBtn.TextColor3 = Color3.new(1, 1, 1)
 shopBtn.TextScaled = true
@@ -1252,7 +1300,7 @@ shopBtn.Parent = frame
 
 starBtn = Instance.new("TextButton")
 starBtn.Size = UDim2.new(0.9, 0, 0, 36)
-starBtn.Position = UDim2.new(0.05, 0, 0, 302)
+starBtn.Position = UDim2.new(0.05, 0, 0, 262)
 starBtn.BackgroundColor3 = Color3.fromRGB(150, 90, 30)
 starBtn.TextColor3 = Color3.new(1, 1, 1)
 starBtn.TextScaled = true
@@ -1264,9 +1312,9 @@ updateInfo = function()
     if infoLbl then
         local bpc, bpm = getBackpackHudCount()
         if bpc and bpm then
-            infoLbl.Text = "Speed: " .. speed .. " SPS   Backpack: " .. bpc .. "/" .. bpm
+            infoLbl.Text = "Backpack: " .. bpc .. "/" .. bpm
         else
-            infoLbl.Text = "Speed: " .. speed .. " SPS   Canes: " .. collectedCount .. "/" .. maxCanes
+            infoLbl.Text = "Canes: " .. collectedCount .. "/" .. maxCanes
         end
     end
 end
@@ -1315,16 +1363,6 @@ addConn(shopBtn.MouseButton1Click:Connect(function()
     else shopBtn.BackgroundColor3 = Color3.fromRGB(120, 50, 50) end
 end))
 
-local function setSlider(a)
-    a = math.clamp(a, 0, 1)
-    speed = math.round(MIN_SPEED + a * (MAX_SPEED - MIN_SPEED))
-    fill.Size = UDim2.new(a, 0, 1, 0)
-    knob.Position = UDim2.new(a, 0, 0.5, 0)
-    updateInfo()
-end
-setSlider((speed - MIN_SPEED) / (MAX_SPEED - MIN_SPEED))
-
-local dragSlider = false
 local dragFrame = false
 local dragStart = Vector2.new()
 local dragCenter = Vector2.new()
@@ -1336,13 +1374,6 @@ local function isMove(i)
     return i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch
 end
 
-addConn(track.InputBegan:Connect(function(i)
-    if isPress(i) then
-        dragSlider = true
-        setSlider((i.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X)
-    end
-end))
-
 addConn(titleBar.InputBegan:Connect(function(i)
     if isPress(i) then
         dragFrame = true
@@ -1353,9 +1384,6 @@ end))
 
 addConn(UIS.InputChanged:Connect(function(i)
     if closed or not isMove(i) then return end
-    if dragSlider then
-        setSlider((i.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X)
-    end
     if dragFrame then
         local d = Vector2.new(i.Position.X, i.Position.Y) - dragStart
         local nc = dragCenter + d
@@ -1368,7 +1396,6 @@ end))
 
 addConn(UIS.InputEnded:Connect(function(i)
     if isPress(i) then
-        dragSlider = false
         dragFrame = false
     end
 end))
@@ -1393,13 +1420,12 @@ local function doStarTrip(hrp, id)
 
     setStatus(true, "Walking to Star...")
     local mr = walkTo(hrp, targetPos, id, true)
-    if mr == "reset" or mr == "dead" then
-        return "reset"
-    end
     if mr ~= "arrived" then
-        setStatus(false, mr == "stopped" and "Stopped" or "Character died")
-        return "failed"
+        if mr == "stopped" then return "failed" end
     end
+
+    local newHrp = getAliveHRP() or hrp
+    hrp = newHrp
 
     local function face()
         if hrp.Parent and ref then
@@ -1529,10 +1555,9 @@ local function collectStarLights(hrp, id)
         if not best then break end
         local target = getPivotPos(best)
         local wr = walkTo(hrp, Vector3.new(target.X, hrp.Position.Y, target.Z), id, true)
-        if wr == "reset" or wr == "dead" then
-            return wr
-        end
-        if wr ~= "arrived" then return false end
+        if wr == "stopped" then return false end
+        local newHrp = getAliveHRP()
+        if newHrp then hrp = newHrp end
         task.wait(0.15)
 
         local prevCur = cH
@@ -1572,7 +1597,7 @@ local function collectStarLights(hrp, id)
     return true
 end
 
--- Shop helpers
+-- Shop
 local function isRed(c)
     return c.R > 0.5 and (c.R - c.G) > 0.15 and (c.R - c.B) > 0.15
 end
@@ -1675,8 +1700,9 @@ local function doShopTrip(hrp, id)
     if not pad then return false end
     local pPos = getPivotPos(pad)
     local wr = walkTo(hrp, Vector3.new(pPos.X, hrp.Position.Y, pPos.Z), id, false)
-    if wr == "reset" or wr == "dead" then return false end
     if wr ~= "arrived" then return false end
+    local newHrp = getAliveHRP()
+    if newHrp then hrp = newHrp end
     task.wait(0.3)
     triggerPrompt(pad)
     pressEHold(0.4)
@@ -1739,11 +1765,10 @@ local function starLoop(id)
     end
     local notifiedGotten = false
     while starRunning and starRunId == id and not closed do
-        local char = player.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not hrp or not hrp.Parent then
+        local hrp = getAliveHRP()
+        if not hrp then
             setStatus(true, "Waiting for character...")
-            task.wait(0.5)
+            task.wait(0.4)
             continue
         end
 
@@ -1755,10 +1780,7 @@ local function starLoop(id)
             local lights = getStarLights()
             if #lights > 0 then
                 setStatus(true, "Collecting Star's lights (" .. curHud .. "/" .. maxHud .. ")...")
-                local res = collectStarLights(hrp, id)
-                if res == "reset" or res == "dead" then
-                    task.wait(1.5)
-                end
+                collectStarLights(hrp, id)
                 if closed or starRunId ~= id or not starRunning then break end
                 continue
             else
@@ -1790,10 +1812,6 @@ local function starLoop(id)
             setStatus(true, "Star interaction (" .. attempt .. "/" .. STAR_MAX_ATTEMPTS .. ")...")
             local res = doStarTrip(hrp, id)
             lastRes = res
-            if res == "reset" or res == "dead" then
-                task.wait(1.5)
-                break
-            end
             if closed or starRunId ~= id or not starRunning then break end
             if res == "completed" then
                 comp = true
@@ -1866,17 +1884,16 @@ local function resetFarmState()
     table.clear(collectedLights)
     table.clear(lightAttempts)
     clearLightCache()
-    collectedCount = 0
+    clearPathViz()
     updateInfo()
 end
 
 local function runLoop(id)
     while running and runId == id and not closed do
-        local char = player.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if not hrp or not hrp.Parent then
-            setStatus(true, "Waiting for character...")
-            task.wait(0.5)
+        local hrp = getAliveHRP()
+        if not hrp then
+            setStatus(true, "Waiting for respawn...")
+            task.wait(0.4)
             continue
         end
 
@@ -1894,7 +1911,7 @@ local function runLoop(id)
             or (collectedCount >= maxCanes)
 
         if isFull and depPos and distToDep > DEPOSIT_RESET_DISTANCE then
-            setStatus(true, "Full & far from " .. depName .. " - resetting to deposit...")
+            setStatus(true, "Full & far from " .. depName .. " - resetting path...")
             sendWebhookThrottled("deposit_far_reset", "🔄 Reset to Deposit", "Backpack full (" .. tostring(bpCur) .. "/" .. tostring(bpMax) .. ") and " .. math.floor(distToDep) .. " studs from " .. tostring(depName) .. ". Resetting path.", 3447003, 10)
             resetFarmState()
         end
@@ -1930,11 +1947,10 @@ local function runLoop(id)
                 return Vector3.new(pos.X, hrp.Position.Y, pos.Z)
             end
             local wr = walkTo(hrp, getter, id, false)
-            if wr == "reset" or wr == "dead" then
-                task.wait(1.5)
+            if wr ~= "arrived" then
+                if wr == "stopped" then break end
                 continue
             end
-            if wr ~= "arrived" then break end
             task.wait(DEPOSIT_WAIT)
             if closed or runId ~= id or not running then break end
             collectedCount = 0
@@ -1952,12 +1968,12 @@ local function runLoop(id)
             setStatus(true, "Walking to next pickup...")
             local bp = getPivotPos(best)
             local wr = walkTo(hrp, Vector3.new(bp.X, hrp.Position.Y, bp.Z), id, false)
-            if wr == "reset" or wr == "dead" then
-                task.wait(1.5)
+            if wr ~= "arrived" then
+                if wr == "stopped" then break end
                 continue
             end
-            if wr ~= "arrived" then break end
-            touchPart(hrp, best)
+            local curHrp = getAliveHRP() or hrp
+            touchPart(curHrp, best)
             triggerPrompt(best)
             collected[best] = true
             collectedCount = collectedCount + 1
@@ -1990,11 +2006,13 @@ addConn(startBtn.MouseButton1Click:Connect(function()
     if running then
         runId = runId + 1
         setRunning(false)
+        clearPathViz()
         setStatus(false, "Stopped")
     else
         if starRunning then
             starRunId = starRunId + 1
             setStarRunning(false)
+            clearPathViz()
         end
         runId = runId + 1
         setRunning(true)
@@ -2008,6 +2026,7 @@ addConn(starBtn.MouseButton1Click:Connect(function()
     if starRunning then
         starRunId = starRunId + 1
         setStarRunning(false)
+        clearPathViz()
         setStatus(false, "Star Quest stopped")
     else
         if isMarkedComplete() then
@@ -2017,6 +2036,7 @@ addConn(starBtn.MouseButton1Click:Connect(function()
         if running then
             runId = runId + 1
             setRunning(false)
+            clearPathViz()
         end
         table.clear(collectedLights)
         table.clear(lightAttempts)
@@ -2035,6 +2055,7 @@ local function closeGui()
     starRunning = false
     runId = runId + 1
     starRunId = starRunId + 1
+    clearPathViz()
     stopHumanoid(player.Character and player.Character:FindFirstChild("HumanoidRootPart"))
     for _, c in ipairs(connections) do c:Disconnect() end
     table.clear(connections)
@@ -2042,16 +2063,22 @@ local function closeGui()
 end
 
 addConn(closeBtn.MouseButton1Click:Connect(closeGui))
+
+-- Do NOT stop farm on respawn; just clear pickup cache and let loops wait/resume
 addConn(player.CharacterAdded:Connect(function()
     if closed then return end
-    runId = runId + 1
-    starRunId = starRunId + 1
     table.clear(collected)
-    collectedCount = 0
-    setRunning(false)
-    setStarRunning(false)
-    updateInfo()
-    setStatus(true, "Press Start")
+    table.clear(collectedLights)
+    table.clear(lightAttempts)
+    clearLightCache()
+    clearPathViz()
+    if not running and not starRunning then
+        collectedCount = 0
+        updateInfo()
+        setStatus(true, "Press Start")
+    else
+        setStatus(true, "Respawned - continuing...")
+    end
 end))
 
 updateInfo()
