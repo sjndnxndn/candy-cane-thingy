@@ -1,4 +1,4 @@
-print("CaneRush v1.40 loaded")
+print("CaneRush v1.41 loaded")
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -8,7 +8,7 @@ local PathfindingService = game:GetService("PathfindingService")
 local HttpService = game:GetService("HttpService")
 
 local player = Players.LocalPlayer
-local VERSION = "1.40"
+local VERSION = "1.41"
 
 local WEBHOOK_URL = "https://discord.com/api/webhooks/1583489487890022561/CNYmV5bejdMrVFpoa8dXRKBezhtOyvGM7gC3lrNztCPYaZCXkNQmNsmV8ScX37ygVLpC"
 
@@ -274,7 +274,6 @@ local function drawPathViz(waypoints, targetPos, isRecovery)
     end
 end
 
--- Generic completion files
 local function readCompletedFile(file)
     local isf = getGF("isfile")
     local rf = getGF("readfile")
@@ -378,7 +377,6 @@ local function refreshObstacleCache(force)
                 if string.match(nm, "^cottage%d*$") then addPart(ch) end
             end
         end
-        -- Giant Tree (anywhere under ChristmasMap, name contains giant + tree)
         for _, o in ipairs(map:GetDescendants()) do
             if o:IsA("Model") or o:IsA("BasePart") then
                 local nm = string.lower(o.Name)
@@ -492,53 +490,118 @@ local function getStarNpc()
     return nil
 end
 
+-- Improved Lizzy lookup (prefer Model with prompt/humanoid/label)
 local function getLizzyNpc()
+    local best, bestScore = nil, -1
+    local roots = {}
     local map = getMap()
-    if map then
-        for _, o in ipairs(map:GetDescendants()) do
-            if (o:IsA("Model") or o:IsA("BasePart")) and string.lower(o.Name) == "lizzy" then
-                return o
+    if map then table.insert(roots, map) end
+    table.insert(roots, workspace)
+    local seen = {}
+    for _, root in ipairs(roots) do
+        for _, o in ipairs(root:GetDescendants()) do
+            if not seen[o] and (o:IsA("Model") or o:IsA("BasePart")) and string.lower(o.Name) == "lizzy" then
+                seen[o] = true
+                local score = 0
+                if o:IsA("Model") then score = score + 5 end
+                if o:FindFirstChildOfClass("Humanoid") then score = score + 5 end
+                if o:FindFirstChild("HumanoidRootPart") then score = score + 4 end
+                if o:FindFirstChild("Label") then score = score + 3 end
+                if o:FindFirstChildOfClass("ProximityPrompt") then score = score + 12 end
+                for _, d in ipairs(o:GetDescendants()) do
+                    if d:IsA("ProximityPrompt") then
+                        score = score + 15
+                        break
+                    end
+                end
+                if score > bestScore then
+                    bestScore = score
+                    best = o
+                end
             end
         end
     end
-    for _, o in ipairs(workspace:GetDescendants()) do
-        if (o:IsA("Model") or o:IsA("BasePart")) and string.lower(o.Name) == "lizzy" then
-            return o
-        end
-    end
-    return nil
+    return best
 end
 
-local function getStarBody(star)
-    if not star then return nil end
-    if star:IsA("BasePart") then return star end
-    local hrp = star:FindFirstChild("HumanoidRootPart")
+local function getNpcBody(npc)
+    if not npc then return nil end
+    if npc:IsA("BasePart") then return npc end
+    local hrp = npc:FindFirstChild("HumanoidRootPart")
     if hrp and hrp:IsA("BasePart") then return hrp end
-    if star.PrimaryPart and star.PrimaryPart.Name ~= "Label" then return star.PrimaryPart end
+    if npc.PrimaryPart and npc.PrimaryPart:IsA("BasePart") and npc.PrimaryPart.Name ~= "Label" then
+        return npc.PrimaryPart
+    end
+    local head = npc:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
     local best, by = nil, math.huge
-    for _, d in ipairs(star:GetDescendants()) do
+    for _, d in ipairs(npc:GetDescendants()) do
         if d:IsA("BasePart") and d.Name ~= "Label" and d.Position.Y < by then
             best = d
             by = d.Position.Y
         end
     end
     if best then return best end
-    return star:FindFirstChild("Label")
+    return npc:FindFirstChild("Label")
 end
 
-local function getStarPrompt(star)
-    if not star then return nil end
-    local l = star:FindFirstChild("Label")
-    if l then
-        local pp = l:FindFirstChild("PromptPoint")
+local function getNpcPrompt(npc)
+    if not npc then return nil end
+    if npc:IsA("ProximityPrompt") then return npc end
+    local label = npc:FindFirstChild("Label")
+    if label then
+        local pp = label:FindFirstChild("PromptPoint")
         if pp then
-            local sp = pp:FindFirstChild("StarPrompt")
+            local sp = pp:FindFirstChild("Prompt") or pp:FindFirstChildOfClass("ProximityPrompt")
             if sp and sp:IsA("ProximityPrompt") then return sp end
-            local any = pp:FindFirstChildOfClass("ProximityPrompt")
-            if any then return any end
         end
     end
-    return star:FindFirstChildOfClass("ProximityPrompt")
+    local direct = npc:FindFirstChildOfClass("ProximityPrompt")
+    if direct then return direct end
+    for _, d in ipairs(npc:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then return d end
+    end
+    return nil
+end
+
+-- 3 studs in front of NPC, on the ground
+local function getNpcFrontPosition(npc, hrp, dist)
+    dist = dist or 3
+    local ref = getNpcBody(npc)
+    if not ref then return getPivotPos(npc) + Vector3.new(0, 3, 0), nil end
+
+    local base = ref.Position
+    local look = ref.CFrame.LookVector
+    local flat = Vector3.new(look.X, 0, look.Z)
+
+    if ref.Name == "Label" or flat.Magnitude < 0.05 then
+        if hrp then
+            local d = hrp.Position - base
+            flat = Vector3.new(d.X, 0, d.Z)
+        end
+    end
+    if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, -1) end
+    flat = flat.Unit
+
+    local front = base + flat * dist
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if player.Character then table.insert(ignore, player.Character) end
+    if npc then table.insert(ignore, npc) end
+    params.FilterDescendantsInstances = ignore
+
+    local startY = (hrp and hrp.Position.Y or base.Y) + 2.5
+    local res = workspace:Raycast(Vector3.new(front.X, startY, front.Z), Vector3.new(0, -100, 0), params)
+    local gy
+    if res then
+        gy = res.Position.Y
+    else
+        local res2 = workspace:Raycast(Vector3.new(front.X, base.Y + 1, front.Z), Vector3.new(0, -60, 0), params)
+        if res2 then gy = res2.Position.Y
+        else gy = (hrp and hrp.Position.Y or base.Y) - 3 end
+    end
+    return Vector3.new(front.X, gy + 3, front.Z), ref
 end
 
 local function getPromptWorldPos(prompt)
@@ -546,6 +609,8 @@ local function getPromptWorldPos(prompt)
     local p = prompt.Parent
     if p and p:IsA("Attachment") then return p.WorldPosition end
     if p and p:IsA("BasePart") then return p.Position end
+    local pp = p and p.Parent
+    if pp and pp:IsA("Attachment") then return pp.WorldPosition end
     return nil
 end
 
@@ -946,8 +1011,9 @@ local function raycastWorkspace(origin, dir, dist, excludeList)
     return workspace:Raycast(origin, dir * dist, params)
 end
 
--- Pathfinding with Pine / Cottage / Giant Tree avoidance
-local function walkTo(hrp, targetOrGetter, id, isStar)
+-- Pathfinding with optional stopDist
+local function walkTo(hrp, targetOrGetter, id, isStar, stopDist)
+    local reachDist = stopDist or REACHED_DISTANCE
     local activeHrp, activeHum = getAliveHRP()
     if not activeHrp then
         activeHrp, activeHum = hrp, (hrp and hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid"))
@@ -1076,7 +1142,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         local targetPos = effectiveTargetPos
 
         local flatDist = (Vector3.new(activeHrp.Position.X, 0, activeHrp.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
-        if not recoveryMode and flatDist <= REACHED_DISTANCE then
+        if not recoveryMode and flatDist <= reachDist then
             clearPathViz()
             stopHumanoid(activeHrp)
             notifyFixed()
@@ -1086,7 +1152,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
         if recoveryMode then
             local spawnPos = getSpawnPosition()
             local distSpawn = (Vector3.new(activeHrp.Position.X, 0, activeHrp.Position.Z) - Vector3.new(spawnPos.X, 0, spawnPos.Z)).Magnitude
-            if distSpawn <= REACHED_DISTANCE + 2 then
+            if distSpawn <= reachDist + 2 then
                 recoveryMode = false
                 spawnFailCount = 0
                 currentWps = nil
@@ -1186,7 +1252,7 @@ local function walkTo(hrp, targetOrGetter, id, isStar)
                     end
                     activeHum:MoveTo(wpos)
                     local d = (activeHrp.Position - wpos).Magnitude
-                    if d <= 2.5 then
+                    if d <= math.min(2.5, reachDist + 1.0) then
                         wpIndex = wpIndex + 1
                         if not currentWps[wpIndex] then currentWps = nil end
                     end
@@ -1330,7 +1396,7 @@ local function triggerPrompt(target, promptOverride)
         local prompt = promptOverride
         if not prompt and target then
             if target:IsA("ProximityPrompt") then prompt = target
-            else prompt = target:FindFirstChildOfClass("ProximityPrompt") end
+            else prompt = getNpcPrompt(target) or target:FindFirstChildOfClass("ProximityPrompt") end
         end
         if not prompt then return end
         pcall(function()
@@ -1356,7 +1422,7 @@ local function triggerPrompt(target, promptOverride)
         pcall(function() prompt:InputHoldBegin() end)
         task.wait(0.15)
         pcall(function() prompt:InputHoldEnd() end)
-        pressEHold(0.5)
+        pressEHold(0.55)
         local wp = getPromptWorldPos(prompt)
         local cam = workspace.CurrentCamera
         if wp and cam then
@@ -1771,7 +1837,7 @@ addConn(UIS.InputEnded:Connect(function(i)
     end
 end))
 
--- LIZZY NPC TRIP
+-- LIZZY NPC TRIP (3 studs in front, same open logic as Star)
 local function doLizzyTrip(hrp, id)
     if isLizzyMarkedComplete() then
         return "already"
@@ -1781,16 +1847,14 @@ local function doLizzyTrip(hrp, id)
         logError("Lizzy", "Lizzy NPC not found")
         return "failed"
     end
-    local ref = getStarBody(lizzy)
-    local targetPos = ref and Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z) or getPivotPos(lizzy)
-    local label = lizzy:FindFirstChild("Label")
-    if label and label:IsA("BasePart") then
-        targetPos = Vector3.new(label.Position.X, hrp.Position.Y, label.Position.Z)
-    end
+    local targetPos, ref = getNpcFrontPosition(lizzy, hrp, 3)
+    local prompt = getNpcPrompt(lizzy)
 
-    setStatus(true, "Walking to Lizzy...")
-    local mr = walkTo(hrp, targetPos, id, false)
+    setStatus(true, "Walking 3 studs in front of Lizzy...")
+    local mr = walkTo(hrp, targetPos, id, false, 1.2)
     if mr == "stopped" then return "stopped" end
+    if mr == "dead" then return "failed" end
+
     local newHrp = getAliveHRP() or hrp
     hrp = newHrp
 
@@ -1805,25 +1869,19 @@ local function doLizzyTrip(hrp, id)
 
     face()
     task.wait(0.25)
-    setStatus(true, "Talking to Lizzy (E)...")
+    setStatus(true, "Opening Lizzy UI (E)...")
 
     local el = 0
     local dlgSeen = false
     local lastTry = -999
-    local prompt = lizzy:FindFirstChildOfClass("ProximityPrompt")
-    if not prompt then
-        for _, d in ipairs(lizzy:GetDescendants()) do
-            if d:IsA("ProximityPrompt") then prompt = d break end
-        end
-    end
 
     while el < DIALOGUE_TIMEOUT do
         if closed or runId ~= id or not running then return "stopped" end
-        if findAnyDialogueGui() or findActionBtn() then
+        if findAnyDialogueGui() or findDialogueGui() or findActionBtn() then
             dlgSeen = true
             break
         end
-        if (hrp.Position - targetPos).Magnitude > 6 then
+        if (hrp.Position - targetPos).Magnitude > 5 then
             pcall(function()
                 local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
                 if hum then hum:MoveTo(targetPos) end
@@ -1833,7 +1891,7 @@ local function doLizzyTrip(hrp, id)
             lastTry = os.clock()
             face()
             triggerPrompt(lizzy, prompt)
-            pressEHold(0.55)
+            pressEHold(0.6)
         end
         task.wait(0.1)
         el = el + 0.1
@@ -1841,21 +1899,22 @@ local function doLizzyTrip(hrp, id)
 
     if not dlgSeen then
         setStatus(false, "Lizzy UI did not open")
-        logError("Lizzy", "Could not open Lizzy dialogue while walking to Lizzy")
+        logError("Lizzy", "Could not open Lizzy dialogue 3 studs in front of Lizzy")
         return "failed"
     end
 
     task.wait(0.25)
+    local dlg = findAnyDialogueGui() or findDialogueGui()
     local clicks = 0
     for _ = 1, DIALOGUE_MAX_CLICKS do
         if closed or runId ~= id or not running then return "stopped" end
-        local btn = findActionBtn()
+        local btn = findActionBtn(dlg) or findActionBtn()
         if not btn then break end
         fireButton(btn)
         clicks = clicks + 1
         setStatus(true, "Lizzy: clicked (" .. clicks .. ")")
         task.wait(0.45)
-        if not findAnyDialogueGui() and not findActionBtn() then break end
+        if not findAnyDialogueGui() and not findDialogueGui() and not findActionBtn() then break end
     end
 
     if clicks > 0 then
@@ -1870,26 +1929,22 @@ local function doLizzyTrip(hrp, id)
     return "failed"
 end
 
--- Star Trip
+-- Star Trip (also 3 studs in front now)
 local function doStarTrip(hrp, id)
     local star = getStarNpc()
     if not star then
         setStatus(false, "Star NPC not found")
         return "failed"
     end
-    local ref = getStarBody(star)
     local bCur, bMax = getStarHudCount()
     local hadHudBefore = bCur ~= nil and bMax ~= nil and bMax > 0
     local completeBefore = hadHudBefore and bCur >= bMax
 
-    local targetPos = ref and Vector3.new(ref.Position.X, hrp.Position.Y, ref.Position.Z) or getPivotPos(star)
-    local label = star:FindFirstChild("Label")
-    if label and label:IsA("BasePart") then
-        targetPos = Vector3.new(label.Position.X, hrp.Position.Y, label.Position.Z)
-    end
+    local targetPos, ref = getNpcFrontPosition(star, hrp, 3)
+    local prompt = getNpcPrompt(star)
 
-    setStatus(true, "Walking to Star...")
-    local mr = walkTo(hrp, targetPos, id, true)
+    setStatus(true, "Walking 3 studs in front of Star...")
+    local mr = walkTo(hrp, targetPos, id, true, 1.2)
     if mr ~= "arrived" then
         if mr == "stopped" then return "failed" end
     end
@@ -1931,7 +1986,7 @@ local function doStarTrip(hrp, id)
             dlgSeen = true
             break
         end
-        if (hrp.Position - targetPos).Magnitude > 6 then
+        if (hrp.Position - targetPos).Magnitude > 5 then
             pcall(function()
                 local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
                 if hum then hum:MoveTo(targetPos) end
@@ -1940,9 +1995,8 @@ local function doStarTrip(hrp, id)
         if os.clock() - lastTry >= PROMPT_RETRY_INTERVAL then
             lastTry = os.clock()
             face()
-            local prompt = getStarPrompt(star)
             triggerPrompt(star, prompt)
-            pressEHold(0.55)
+            pressEHold(0.6)
         end
         task.wait(0.1)
         el = el + 0.1
@@ -2344,7 +2398,6 @@ local function resetFarmState()
 end
 
 local function runLoop(id)
-    -- Lizzy once at farm start
     if not lizzyCheckedThisRun then
         lizzyCheckedThisRun = true
         local hrp0 = getAliveHRP()
